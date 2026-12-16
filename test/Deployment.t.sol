@@ -24,36 +24,34 @@ contract DeploymentTest is AccountSetup {
 
     function testDeterministicDeploymentVectors() public view {
         // Independently computed with ethers for src/examples/vectors.json.
-        assertEq(address(issuer), 0xA1DcE04c611C69365FA93d7eAC3acfe82A1328E8);
-        assertEq(implementation, 0x9AFD1B1e3897790cFd3c83C5E221bdA6957614E7);
-        assertEq(address(adapter4337), 0x25027934A51423aC638a591b46A03B40A9Ae7179);
-        assertEq(address(adapterFrames), 0xC2f66a78C0F12Fdda77ff7C36eFBBF0E473815a8);
-        assertEq(module4337, 0x27aBbf3447f0B74c111dA943C0995Cc252cA1a3A);
+        assertEq(address(issuer), 0x5e764df2B1Fe7235530c24D5D4f3e370B6B31967);
+        assertEq(implementation, 0xB41d7dFf0E3D512e59282bc379b4f68c5d5aa1aE);
+        assertEq(address(adapter4337), 0x146e19Fe780f83C4447E26E908acF558ee2F32B8);
+        assertEq(address(adapterFrames), 0xB0B5EF7919EF6D0E23374fc000f1D7F170185312);
+        assertEq(module4337, 0x1A3b3bDf3bb9B459b888eb69F597761D18D87431);
         assertEq(module7710, 0x5766Ca2C9993E739c8D6d54e586125E83B76A76e);
-        assertEq(moduleFrames, 0x8E41a0e3A4038B5b03C57300b6c1BecfF2C57d67);
-        assertEq(address(claims), 0x9c49331b1c3F7A71080dBcbBf054e1010C734A7f);
-        assertEq(address(core), 0x2a98f8e01A3703E4b37df0882811c315FE4372ee);
+        assertEq(moduleFrames, 0xE4766E21Cfb373954e76f067ad78A065358A5741);
+        assertEq(address(claims), 0x2Ba43bB562105958f395690F3E592ceeeBeC8a6D);
+        assertEq(address(core), 0x386200C086a671143F988ea4A219f16427097992);
         assertEq(address(ecdsaVerifier), 0x2d2ABc8a36110D6fF80C1574143A31350F831e73);
         assertEq(address(sphincsVerifier), 0xc926c2a8ca99dC037e3664e25018b3E6fe7c5A13);
-        assertEq(proxy, 0x2d0bC8F59a68c08da3420CC3cD20ca4D19810071);
+        assertEq(proxy, 0x2627A03Fc5c53a0DC1F460dc3Fdf1d0f87A0e2b4);
         Signer memory pq =
             Signer(sphincsVerifier, hex"111111111111111111111111111111111111111111111111111111111111111111111111");
-        assertEq(issuer.getAddress(_list(pq), 0), 0xB070aF17B5102d142748D7ABbea190B557e7C33f);
+        assertEq(issuer.getAddress(_list(pq), 0), 0xd2fdC034C93763Ed7B79Be54427eF7fe85068793);
         Signer[] memory hybrid = new Signer[](2);
         hybrid[0] = _ecdsa(owner);
         hybrid[1] = pq;
-        assertEq(issuer.getAddress(hybrid, 0), 0x681C7fEe3dd36692D3ed888963cd635F0C488cf2);
+        assertEq(issuer.getAddress(hybrid, 0), 0x3a9D800d3cfd6Faf2Ad57ba7A1c48540C3155F0A);
         (hybrid[0], hybrid[1]) = (hybrid[1], hybrid[0]);
-        assertEq(issuer.getAddress(hybrid, 0), 0x892D5014F78e4f750d8cBF0542005481f5a7Be20);
+        assertEq(issuer.getAddress(hybrid, 0), 0x3285a325cdCE6B373f53A106Ed9284a34850003c);
     }
 
     function testSaltNonceDeploysDistinctAccountsAtUpdateNonceZero() public {
         Signer[] memory initial = _list(_ecdsa(owner));
-        bytes memory init = bytes.concat(
-            vm.getCode("ERC1967Proxy.sol:ERC1967Proxy"),
-            abi.encode(address(core), abi.encodeCall(Bootloader.initializeBootloader, initial))
-        );
-        address otherNonce = vm.computeCreate2Address(bytes32(uint256(7)), keccak256(init), address(issuer));
+        bytes32 salt = keccak256(abi.encode(initial, uint256(7)));
+        address otherNonce = vm.computeCreate2Address(salt, _proxyHash(), address(issuer));
+        assertEq(otherNonce, 0x2E2dFe482fD9D0fF1759c2CfaE48CA9B7620A94E); // ethers nonce 7
         assertEq(issuer.getAddress(initial, 7), otherNonce);
         assertNotEq(otherNonce, proxy);
         assertEq(issuer.create(initial, 7), otherNonce);
@@ -61,6 +59,10 @@ contract DeploymentTest is AccountSetup {
         Bootloader deployed = Bootloader(otherNonce);
         assertEq(abi.encode(deployed.signers()), abi.encode(initial));
         assertEq(deployed.updateNonce(), 0);
+        vm.prank(address(issuer));
+        vm.expectRevert(Bootloader.Unauthorized.selector);
+        deployed.initializeBootloader(_list(_ecdsa(other)));
+        assertEq(abi.encode(deployed.signers()), abi.encode(initial));
     }
 
     function testSaltNonceWorksForSignedFirstUse() public {
@@ -74,13 +76,15 @@ contract DeploymentTest is AccountSetup {
         assertEq(AccountModular(payable(predicted)).updateNonce(), 1);
     }
 
-    function testCreate2InputsAreExactlyProxyCoreAndInitialList() public {
+    function _proxyHash() private view returns (bytes32) {
+        return
+            keccak256(bytes.concat(vm.getCode("ERC1967Proxy.sol:ERC1967Proxy"), abi.encode(address(core), bytes(""))));
+    }
+
+    function testCreate2CommitsSignersAndNonceWithFixedProxyCode() public {
         Signer memory initial = _ecdsa(owner);
-        bytes memory init = bytes.concat(
-            vm.getCode("ERC1967Proxy.sol:ERC1967Proxy"),
-            abi.encode(address(core), abi.encodeCall(Bootloader.initializeBootloader, _list(initial)))
-        );
-        assertEq(proxy, vm.computeCreate2Address(0, keccak256(init), address(issuer)));
+        bytes32 salt = keccak256(abi.encode(_list(initial), uint256(0)));
+        assertEq(proxy, vm.computeCreate2Address(salt, _proxyHash(), address(issuer)));
         assertNotEq(proxy, issuer.getAddress(_list(_ecdsa(other)), 0));
         assertNotEq(proxy, issuer.getAddress(_list(Signer(sphincsVerifier, abi.encodePacked(owner))), 0));
         vm.etch(address(ecdsaVerifier), "");

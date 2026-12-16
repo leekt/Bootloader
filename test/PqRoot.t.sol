@@ -6,24 +6,18 @@ import {Bootloader} from "../src/Bootloader.sol";
 import {Signer} from "../src/auth/Signer.sol";
 import {AccountSetup} from "./helpers/AccountSetup.sol";
 
-contract Taker {
-    function take() external {}
-}
-
 contract PqRootTest is AccountSetup {
     uint256 internal constant CHAIN_B = 8453;
 
     LeanSphincsSigner.Key private root;
     Signer private initial;
     address private sender;
-    address private taker;
 
     function setUp() public override {
         _base();
         root = LeanSphincsSigner.keygen(keccak256("pq root"), 5);
         initial = Signer(sphincsVerifier, abi.encodePacked(root.pkSeed, root.pkRoot));
         sender = issuer.getAddress(_list(initial), 0);
-        taker = address(new Taker());
     }
 
     function _only(bytes memory data) private pure returns (bytes[] memory calls) {
@@ -62,7 +56,7 @@ contract PqRootTest is AccountSetup {
 
         assertTrue(vm.revertToState(fresh));
         vm.chainId(CHAIN_B);
-        bytes[] memory grab = _migration(taker, abi.encodeCall(Taker.take, ()));
+        bytes[] memory grab = _migration(implementation, _activate(initial));
         bytes memory byHot = _sig(OTHER_KEY, _bootHash(sender, address(this), initial, 0, grab));
         vm.expectRevert(Bootloader.InvalidSignature.selector);
         issuer.createAccount(_list(initial), 0, grab, byHot);

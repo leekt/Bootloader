@@ -37,7 +37,7 @@ contract EncodedKeyAccount is AccountModular {
 }
 
 contract KeyConfigTest is AccountSetup {
-    function testStorageChangePreservesSignerThenRotatesAndValidates() public {
+    function testExplicitImportCannotBypassTheSignerStorageCheck() public {
         _direct(_aa());
         address next = _deploy("KeyConfig.t.sol:EncodedKeyAccount", "");
         bytes32 hash = account.signerHash();
@@ -45,23 +45,16 @@ contract KeyConfigTest is AccountSetup {
             address(uint160(uint256(vm.load(proxy, keccak256(abi.encode(SIGNER_STORAGE)))))), address(ecdsaVerifier)
         );
         bytes memory setup = abi.encodeCall(EncodedKeyAccount.importSigner, ());
-        _signed(_updates(_code(next, setup)), OWNER_KEY);
-        assertEq(_target(), next);
+        bytes[] memory change = _updates(_code(next, setup));
+        bytes memory approval = _sig(OWNER_KEY, _updateHash(account, change, DEADLINE));
+        vm.expectRevert(AccountAuth.InvalidImplementation.selector);
+        account.execute(OPDATA, _signedData(change, DEADLINE, approval));
+        assertEq(_target(), implementation);
         assertEq(account.signerHash(), hash);
-        assertEq(account.updateNonce(), 2);
-        assertEq(vm.load(proxy, SIGNER_STORAGE), 0);
-        assertEq(uint256(vm.load(proxy, bytes32(uint256(SIGNER_STORAGE) + 1))), 2);
+        assertEq(account.updateNonce(), 1);
+        assertEq(uint256(vm.load(proxy, SIGNER_STORAGE)), 1);
+        assertEq(uint256(vm.load(proxy, bytes32(uint256(SIGNER_STORAGE) + 1))), 1);
         _receipt(_ordinary(), true);
-        _signed(_updates(_proven(other, OTHER_KEY)), OWNER_KEY);
-        assertEq(account.signerHash(), keccak256(abi.encode(_list(_ecdsa(other)))));
-        assertEq(account.updateNonce(), 3);
-        assertEq(vm.load(proxy, SIGNER_STORAGE), 0);
-        assertEq(issuer.getAddress(_list(_ecdsa(owner)), 0), proxy);
-        bytes memory change = _single(3, _proven(owner, OWNER_KEY));
-        _receipt(_update(change, "", OTHER_KEY), true);
-        assertEq(account.signerHash(), hash);
-        assertEq(account.updateNonce(), 4);
-        assertEq(vm.load(proxy, SIGNER_STORAGE), 0);
     }
 
     function testChangingStorageWithoutImportingTheKeyReverts() public {

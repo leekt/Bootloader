@@ -8,7 +8,8 @@ import {Signer} from "./auth/Signer.sol";
 /// @notice Shared account ABI before and after installing a compatible implementation.
 /// @dev For BATCH_OPDATA_MODE, execute takes abi.encode(Call[], abi.encode(route, updates, authorization)).
 /// Updates are setSigners, migrate, or both in order. Implementations define the authorization bytes
-/// and may accept additional updates. Bootloader requires an empty Call[] and a framed signature bundle.
+/// and may accept additional updates. Bootloader requires an empty Call[] and framed signatures or
+/// the single byte 0x01 to check explicit claims over the same update digest.
 interface IPortableAccount is IERC7821 {
     function signers() external view returns (Signer[] memory);
     function updateNonce() external view returns (uint256);

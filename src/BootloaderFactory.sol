@@ -15,14 +15,17 @@ contract BootloaderFactory {
 
     event AccountCreated(address indexed account, bytes32 indexed initialSignerHash);
 
-    function _creationCode(Signer[] calldata initial) private view returns (bytes memory) {
+    function _salt(Signer[] calldata initial, uint256 nonce) private view returns (bytes32) {
         SignerLib.check(initial);
-        bytes memory args = abi.encode(address(bootloader), abi.encodeCall(Bootloader.initializeBootloader, initial));
-        return bytes.concat(type(ERC1967Proxy).creationCode, args);
+        return keccak256(abi.encode(initial, nonce));
+    }
+
+    function _creationCode() private view returns (bytes memory) {
+        return bytes.concat(type(ERC1967Proxy).creationCode, abi.encode(address(bootloader), bytes("")));
     }
 
     function getAddress(Signer[] calldata initial, uint256 nonce) public view returns (address) {
-        return Create2.computeAddress(bytes32(nonce), keccak256(_creationCode(initial)));
+        return Create2.computeAddress(_salt(initial, nonce), keccak256(_creationCode()));
     }
 
     /// @notice Permissionless deployment only. Existing accounts are returned without a call.
@@ -42,8 +45,8 @@ contract BootloaderFactory {
     }
 
     function _create(Signer[] calldata initial, uint256 nonce, bool fresh) private returns (address account) {
-        bytes memory code = _creationCode(initial);
-        bytes32 salt = bytes32(nonce);
+        bytes32 salt = _salt(initial, nonce);
+        bytes memory code = _creationCode();
         account = Create2.computeAddress(salt, keccak256(code));
         if (account.code.length != 0) {
             require(!fresh, AccountAuth.AlreadyInitialized());
@@ -51,6 +54,7 @@ contract BootloaderFactory {
         }
         address deployed = Create2.deploy(0, salt, code);
         assert(deployed == account);
+        Bootloader(account).initializeBootloader(initial);
         emit AccountCreated(account, keccak256(abi.encode(initial)));
     }
 }

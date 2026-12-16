@@ -88,18 +88,22 @@ contract Transport4337 is BatchTransport, IAccount {
                 InvalidApplication()
             );
         }
-        // Bind the capability to the implementation that will actually receive EntryPoint's call.
         PENDING_CALLER_SLOT.asAddress().tstore(msg.sender);
-        PENDING_EXECUTION_SLOT.asBytes32()
-            .tstore(keccak256(abi.encode(ERC1967Utils.getImplementation(), SELF, hash, keccak256(op.callData))));
+        PENDING_EXECUTION_SLOT.asBytes32().tstore(_pendingHash(hash, op.callData));
         return 0;
+    }
+
+    function _pendingHash(bytes32 hash, bytes calldata data) private view returns (bytes32) {
+        address implementation = ERC1967Utils.getImplementation();
+        // A delegated EOA has no proxy slot. Its account checks the actual designation.
+        if (implementation == address(0)) implementation = _account().implementation();
+        return keccak256(abi.encode(implementation, SELF, hash, keccak256(data)));
     }
 
     function _authorizeExecution() internal view override {
         require(msg.sender == ENTRY_POINT_V09, Unauthorized());
         bytes32 hash = entryPoint().getCurrentUserOpHash();
-        bytes32 expected = keccak256(abi.encode(ERC1967Utils.getImplementation(), SELF, hash, keccak256(msg.data)));
-        require(hash != 0 && PENDING_EXECUTION_SLOT.asBytes32().tload() == expected, Unauthorized());
+        require(hash != 0 && PENDING_EXECUTION_SLOT.asBytes32().tload() == _pendingHash(hash, msg.data), Unauthorized());
     }
 
     function _afterExecution() internal override {

@@ -40,7 +40,7 @@ diff -u \
   <(find src -type f \( -name '*.sol' -o -name '*.yul' \) ! -path 'src/examples/*' | LC_ALL=C sort)
 check_unit AccountUpdates AccountUpdates "$frames|$aa|$batch|$schemes" "$methods|$transport_methods|$batch_methods"
 check_unit AccountModular AccountModular "$frames|$aa|$schemes|src/examples/transports/|TransportConfigs" "$frames|$methods|$delegation|executeFromExecutor|entryPoint|validateUserOp|isValidSignature"
-# AccountModular is the only UUPS implementation shipped under src/examples.
+# AccountModular is the only UUPS target. The delegate inherits the selector but must reject it.
 implementations=$(jq -r '
   select((.bytecode.object | length) > 2 and .methodIdentifiers["proxiableUUID()"] != null)
   | .metadata.settings.compilationTarget | to_entries[]
@@ -48,7 +48,12 @@ implementations=$(jq -r '
 ' out/*.sol/*.json | while read -r source contract; do
   if [[ -f "$source" ]]; then echo "$contract"; fi
 done)
-[[ "$implementations" == AccountModular ]] || { echo "Expected AccountModular only, found $implementations" >&2; exit 1; }
+[[ "$(echo "$implementations" | LC_ALL=C sort)" == $'Account7702\nAccountModular' ]] || {
+  echo "Unexpected proxiableUUID selectors: $implementations" >&2
+  exit 1
+}
+forge test --offline --match-contract '^SponsoredSetupTest$' --match-test '^testDelegateCannotActAsProxyImplementation\(\)$' --json \
+  | jq -e '[.[].test_results[].status] == ["Success"]' >/dev/null
 # Pin the portable actions and ERC-7821 entry points on both sides of a switch.
 common='{
   "checkSigners((address,bytes)[])":"76429de9",
@@ -109,6 +114,13 @@ jq -e --argjson updates "$updates" --argjson portable "$portable" '
     "transportFor(bytes4)":"ae05e212"
   })
 ' out/AccountModular.sol/AccountModular.json >/dev/null
+jq -e --slurpfile modular out/AccountModular.sol/AccountModular.json '
+  .methodIdentifiers == ($modular[0].methodIdentifiers + {
+    "initialize4337((address,bytes)[])":"77899d87",
+    "initializeSponsored4337((address,bytes)[],bytes)":"de10cfd6",
+    "sponsoredSetupHash(address,(address,bytes)[])":"51d6e661"
+  }) and all(.abi[] | select(.name == "proxiableUUID" or .name == "checkSigners"); .stateMutability == "pure")
+' out/Account7702.sol/Account7702.json >/dev/null
 
 # Only ERC-4337 handles execute. The external ERC-7710 manager uses executeFromExecutor.
 module_sources="$schemes|src/(examples/(AccountModular|AccountUpdates)|Bootloader|auth/(KeyConfig|AccountAuth))"
@@ -139,11 +151,23 @@ while read -r method; do
     exit 1
   }
 done < <(jq -r '.abi[] | select(.type == "function") | .name' out/AccountModular.sol/AccountModular.json)
+delegated=$(sed -n '/function _reserved(/,/^    }/p' src/examples/Account7702.sol)
+[[ "$delegated" == *'super._reserved(s)'* ]]
+for method in initialize4337 initializeSponsored4337 sponsoredSetupHash; do
+  [[ "$delegated" == *"this.$method.selector"* ]] || { echo "Missing reserved delegate selector for $method" >&2; exit 1; }
+done
 check_unit FactoryAdapters Factory4337 "$frames|$schemes|$batch_logic" "$frames|$methods|$batch_methods"
 for verifier in Secp256k1Verifier SphincsVerifier AllOfVerifier; do
   check_unit Verifiers "$verifier" "$frames" "$frames"
 done
 check_unit FrameClaims FrameClaims "$module_sources|$aa|$batch|/FrameCode\.sol" '^$'
+# The only checker method visible to the Bootloader is read-only and takes the explicit digest.
+for contract in Bootloader.sol/IUpdateClaims FrameClaims.sol/FrameClaims; do
+  jq -e '.methodIdentifiers["checkClaims((address,bytes)[],bytes32)"] == "7170513f"
+    and any(.abi[]; .name == "checkClaims" and .stateMutability == "view" and .outputs == [])' \
+    "out/$contract.json" >/dev/null
+done
+jq -e '.methodIdentifiers | length == 1' out/Bootloader.sol/IUpdateClaims.json >/dev/null
 create='{
   "createAccount((address,bytes)[],uint256,bytes[],bytes)":"d9ffa247"
 }'

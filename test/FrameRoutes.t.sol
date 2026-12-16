@@ -192,7 +192,7 @@ contract FrameRoutesTest is FrameSetup {
         _direct(_aa(), _frames());
         Request memory req = _request("", abi.encodeCall(AccountUpdates.signerHash, ()), OWNER_KEY);
         assertEq(req.nonce, 1);
-        assertEq(_frameHash(req), 0x3de34b8738fd3802664d7f405e4d32b5b92834019f0fafb791f07569a9cf57db);
+        assertEq(_frameHash(req), 0x979c5a682eb0ae7568b1091421ac4fdfd5214b7cc38d18d46cc09df5aedc0fbc);
     }
 
     function testVerifyUsesOnlyTheCurrentProxySignerAfterRotation() public {

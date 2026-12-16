@@ -7,10 +7,6 @@ import {Bootloader} from "../src/Bootloader.sol";
 import {Signer} from "../src/auth/Signer.sol";
 import {AccountSetup} from "./helpers/AccountSetup.sol";
 
-contract PairTaker {
-    function take() external {}
-}
-
 contract AllOfRootTest is AccountSetup {
     uint256 internal constant CHAIN_B = 8453;
 
@@ -18,7 +14,6 @@ contract AllOfRootTest is AccountSetup {
     LeanSphincsSigner.Key private pq;
     Signer private initial;
     address private sender;
-    address private taker;
 
     function setUp() public override {
         _base();
@@ -30,7 +25,6 @@ contract AllOfRootTest is AccountSetup {
         (keys[0], keys[1]) = (abi.encodePacked(pq.pkSeed, pq.pkRoot), abi.encodePacked(owner));
         initial = Signer(allOf, abi.encode(verifiers, keys));
         sender = issuer.getAddress(_list(initial), 0);
-        taker = address(new PairTaker());
     }
 
     function _only(bytes memory data) private pure returns (bytes[] memory calls) {
@@ -66,7 +60,7 @@ contract AllOfRootTest is AccountSetup {
 
     function testBrokenEcdsaHalfCannotTakeUndeployedChain() public {
         vm.chainId(CHAIN_B);
-        bytes[] memory grab = _migration(taker, abi.encodeCall(PairTaker.take, ()));
+        bytes[] memory grab = _migration(implementation, _activate(initial));
         bytes32 digest = _digest(grab);
         bytes memory ecdsaOnly = _raw(OWNER_KEY, digest);
 
