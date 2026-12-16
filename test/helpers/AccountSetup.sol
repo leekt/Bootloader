@@ -366,7 +366,10 @@ abstract contract AccountSetup is Test {
 
     function _create(bytes memory initData) private {
         bytes memory approval = _approval(address(this), implementation, initData);
-        assertEq(issuer.createAccount(_list(_ecdsa(owner)), 0, _migration(implementation, initData), approval), proxy);
+        assertEq(
+            issuer.createAndMigrateWithSig(_list(_ecdsa(owner)), 0, _migration(implementation, initData), approval),
+            proxy
+        );
         assertEq(_target(), implementation);
         assertEq(account.initialAuthority(), account.authorityHash());
     }
@@ -415,7 +418,7 @@ abstract contract AccountSetup is Test {
         bytes memory initCode = abi.encodePacked(
             address(adapter4337),
             abi.encodeCall(
-                FactoryAdapter.createAccount, (_list(initial), 0, _migration(implementation, setup), approval)
+                FactoryAdapter.createAndMigrateWithSig, (_list(initial), 0, _migration(implementation, setup), approval)
             )
         );
         op = _op(proxy, initCode, _mark());

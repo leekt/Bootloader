@@ -49,7 +49,7 @@ contract OrderedSignersTest is FrameSetup, DelegationSetup {
         Signer[] memory list = _hybrid(pq);
         bytes[] memory calls = _installCalls(list, routes);
         bytes32 hash = _bootHash(proxy, address(this), list, 0, calls);
-        issuer.createAccount(list, 0, calls, _approvalFor(pq, hash));
+        issuer.createAndMigrateWithSig(list, 0, calls, _approvalFor(pq, hash));
     }
 
     function testFirstUseAndValidationUpdateBothRequireTheFullHybridAuthority() public {
@@ -59,7 +59,7 @@ contract OrderedSignersTest is FrameSetup, DelegationSetup {
         bytes32 setup = _bootHash(proxy, address(adapter4337), list, 0, calls);
         bytes memory approval = _approvalFor(pq, setup);
         bytes memory init = abi.encodePacked(
-            address(adapter4337), abi.encodeCall(FactoryAdapter.createAccount, (list, 0, calls, approval))
+            address(adapter4337), abi.encodeCall(FactoryAdapter.createAndMigrateWithSig, (list, 0, calls, approval))
         );
         PackedUserOperation memory op = _op(proxy, init, _mark());
         op.accountGasLimits = bytes32((uint256(2_500_000) << 128) | 180_000);
@@ -153,7 +153,8 @@ contract OrderedSignersTest is FrameSetup, DelegationSetup {
         Signer[] memory list = _hybrid(pq);
         bytes[] memory calls = _installCalls(list, _one(_frames()));
         bytes32 setup = _bootHash(proxy, address(adapterFrames), list, 0, calls);
-        bytes memory deploy = abi.encodeCall(FactoryAdapter.createAccount, (list, 0, calls, _approvalFor(pq, setup)));
+        bytes memory deploy =
+            abi.encodeCall(FactoryAdapter.createAndMigrateWithSig, (list, 0, calls, _approvalFor(pq, setup)));
         bytes32 authority = keccak256(abi.encode(implementation, uint256(1), list));
         Request memory req = _request(deploy, abi.encodeCall(AccountUpdates.signerHash, ()), OWNER_KEY, authority);
         bytes32 claim = keccak256(list[1].key);

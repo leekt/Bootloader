@@ -7,6 +7,7 @@ import {AccountAuth} from "../src/auth/AccountAuth.sol";
 import {Signer} from "../src/auth/Signer.sol";
 import {AccountModular} from "../src/examples/AccountModular.sol";
 import {FrameConstants} from "../src/examples/ExampleConstants.sol";
+import {FactoryAdapter} from "../src/examples/transports/FactoryAdapters.sol";
 import {FrameClaims} from "../src/examples/transports/frames/FrameClaims.sol";
 import {IFrameVerifier} from "../src/examples/transports/frames/IFrameVerifier.sol";
 import {FrameSetup, StaticInstructions} from "./helpers/FrameSetup.sol";
@@ -37,7 +38,7 @@ contract ModeledUpdateClaimsTest is FrameSetup {
     }
 
     function _create(bytes[] memory changes) private {
-        issuer.createAccount(initial, 0, changes, hex"01");
+        issuer.createAndMigrateWithClaim(initial, 0, changes);
     }
 
     function testSignatureAndExplicitClaimUseTheSameInstallationDigest() public {
@@ -45,7 +46,7 @@ contract ModeledUpdateClaimsTest is FrameSetup {
         bytes[] memory changes = _migration(implementation, setup);
         bytes32 digest = _bootHash(proxy, address(this), initial, 0, changes);
         uint256 snapshot = vm.snapshotState();
-        issuer.createAccount(initial, 0, changes, _sig(OWNER_KEY, digest));
+        issuer.createAndMigrateWithSig(initial, 0, changes, _sig(OWNER_KEY, digest));
         bytes32 installed = account.authorityHash();
         assertTrue(vm.revertToState(snapshot));
 
@@ -55,8 +56,11 @@ contract ModeledUpdateClaimsTest is FrameSetup {
         _create(changes);
         assertEq(proxy.code.length, 0);
         _claim(OWNER_KEY, digest);
+        // Even a valid claim cannot be selected through the signature entry point.
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(initial, 0, changes, hex"0100");
+        issuer.createAndMigrateWithSig(initial, 0, changes, hex"01");
+        vm.expectRevert(Bootloader.InvalidSignature.selector);
+        issuer.createAndMigrateWithSig(initial, 0, changes, hex"0100");
         vm.expectRevert(_missing(owner));
         _create(_migration(nextImplementation, setup));
         vm.expectRevert(_missing(owner));
@@ -65,13 +69,32 @@ contract ModeledUpdateClaimsTest is FrameSetup {
         vm.expectRevert(_missing(owner));
         _create(changes);
         vm.expectRevert(_missing(owner));
-        issuer.createAccount(initial, 1, changes, hex"01");
+        issuer.createAndMigrateWithClaim(initial, 1, changes);
         assertEq(proxy.code.length, 0);
         _create(changes);
         assertEq(account.authorityHash(), installed);
         assertEq(account.updateNonce(), 1);
         assertFalse(model.senderApproved());
         assertEq(model.payer(), address(0));
+        vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
+        _create(changes);
+    }
+
+    function testClaimAdapterRequiresItsCallerAndItsOwnRoute() public {
+        bytes[] memory changes = _migration(implementation, _activate(_ecdsa(owner)));
+        _claim(OWNER_KEY, _bootHash(proxy, address(adapterFrames), initial, 0, changes));
+        vm.expectRevert(_missing(owner));
+        _create(changes);
+        vm.expectRevert(FactoryAdapter.Unauthorized.selector);
+        adapterFrames.createAndMigrateWithClaim(initial, 0, changes);
+        vm.prank(FRAME_CALLER);
+        vm.expectRevert(Bootloader.InvalidSignature.selector);
+        adapterFrames.createAndMigrateWithSig(initial, 0, changes, hex"01");
+        assertEq(proxy.code.length, 0);
+        vm.prank(FRAME_CALLER);
+        assertEq(adapterFrames.createAndMigrateWithClaim(initial, 0, changes), proxy);
+        assertEq(_target(), implementation);
+        assertEq(account.updateNonce(), 1);
     }
 
     function _rotation(uint256 proofKey) private view returns (bytes memory) {
@@ -174,7 +197,7 @@ contract ModeledUpdateClaimsTest is FrameSetup {
         vm.expectRevert(Bootloader.InvalidSignature.selector);
         _create(changes);
         bytes32 digest = _bootHash(proxy, address(this), initial, 0, changes);
-        issuer.createAccount(initial, 0, changes, _sig(OWNER_KEY, digest));
+        issuer.createAndMigrateWithSig(initial, 0, changes, _sig(OWNER_KEY, digest));
         assertEq(_target(), implementation);
     }
 }

@@ -65,15 +65,15 @@ contract AllOfRootTest is AccountSetup {
         bytes memory ecdsaOnly = _raw(OWNER_KEY, digest);
 
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, grab, _both(new bytes(5646), ecdsaOnly));
+        issuer.createAndMigrateWithSig(_list(initial), 0, grab, _both(new bytes(5646), ecdsaOnly));
 
         bytes[] memory one = new bytes[](1);
         one[0] = ecdsaOnly;
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, grab, _pack(abi.encode(one)));
+        issuer.createAndMigrateWithSig(_list(initial), 0, grab, _pack(abi.encode(one)));
         assertEq(sender.code.length, 0);
 
-        issuer.createAccount(_list(initial), 0, grab, _both(LeanSphincsSigner.sign(pq, digest, 0), ecdsaOnly));
+        issuer.createAndMigrateWithSig(_list(initial), 0, grab, _both(LeanSphincsSigner.sign(pq, digest, 0), ecdsaOnly));
         assertGt(sender.code.length, 0);
     }
 
@@ -86,7 +86,7 @@ contract AllOfRootTest is AccountSetup {
             bytes[] memory rotation =
                 _only(abi.encodeCall(Bootloader.setSigners, (_list(hot), _proofs(_accept(hot, OTHER_KEY)))));
             bytes32 digest = _digest(rotation);
-            issuer.createAccount(
+            issuer.createAndMigrateWithSig(
                 _list(initial), 0, rotation, _both(LeanSphincsSigner.sign(pq, digest, 0), _raw(OWNER_KEY, digest))
             );
             assertEq(abi.encode(Bootloader(sender).signers()), abi.encode(_list(hot)));

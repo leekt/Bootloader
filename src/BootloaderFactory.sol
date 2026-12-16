@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {BATCH_OPDATA_MODE} from "./Constants.sol";
-import {Call, IPortableAccount, UpdateExecution} from "./IPortableAccount.sol";
+import {Call, IPortableAccount} from "./IPortableAccount.sol";
 import {Bootloader} from "./Bootloader.sol";
 import {AccountAuth} from "./auth/AccountAuth.sol";
 import {Signer, SignerLib} from "./auth/Signer.sol";
@@ -33,14 +33,35 @@ contract BootloaderFactory {
         return _create(initial, nonce, false);
     }
 
-    /// @notice First use is atomic. A signer-only approval leaves the proxy on Bootloader.
-    /// @param calls The ordered Bootloader updates carried inside ERC-7821 opData.
-    function createAccount(Signer[] calldata initial, uint256 nonce, bytes[] calldata calls, bytes calldata signature)
+    /// @notice Deploy and authorize the ordered updates with packed ERC-7913 signatures.
+    function createAndMigrateWithSig(
+        Signer[] calldata initial,
+        uint256 nonce,
+        bytes[] calldata updates,
+        bytes calldata signatures
+    ) external returns (address) {
+        // A one-byte authorization is reserved for claims and cannot be a framed signature bundle.
+        require(signatures.length != 1, Bootloader.InvalidSignature());
+        return _createAndExecute(initial, nonce, updates, signatures);
+    }
+
+    /// @notice Deploy and check explicit claims over the same ordered update digest.
+    function createAndMigrateWithClaim(Signer[] calldata initial, uint256 nonce, bytes[] calldata updates)
         external
-        returns (address account)
+        returns (address)
     {
+        return _createAndExecute(initial, nonce, updates, hex"01");
+    }
+
+    /// @dev Both routes are fresh-only. A signer-only update leaves the proxy on Bootloader.
+    function _createAndExecute(
+        Signer[] calldata initial,
+        uint256 nonce,
+        bytes[] calldata updates,
+        bytes memory authorization
+    ) private returns (address account) {
         account = _create(initial, nonce, true);
-        bytes memory opData = UpdateExecution.encodeOpData(msg.sender, calls, signature);
+        bytes memory opData = abi.encode(msg.sender, updates, authorization);
         IPortableAccount(account).execute(BATCH_OPDATA_MODE, abi.encode(new Call[](0), opData));
     }
 

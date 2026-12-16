@@ -68,13 +68,14 @@ proxy    = last20(keccak256(0xff || factory || salt || keccak256(creation)))
 
 The wallet chooses the `uint256` deployment nonce independently of transaction nonces and `updateNonce`. The proxy creation code is fixed for the factory. Immediately after CREATE2 the factory calls `initializeBootloader(initial)` once, before returning or executing any updates. A failure reverts deployment. Every new proxy starts with its committed list and update nonce zero.
 
-`getAddress(initial, nonce)`, `create(initial, nonce)` and `createAccount(initial, nonce, calls, signature)` run identical structural checks. **On-chain prediction needs verifier code on that chain.** The checks make no verifier calls. They cannot establish key format, possession, future availability or support for another transport. The [example verifiers](src/examples/Verifiers.sol) use a 20-byte ECDSA address or the 36-byte leanSPHINCS `P || root`. A custom verifier only needs the [ERC-7913](https://eips.ethereum.org/EIPS/eip-7913) verifier ABI.
+Prediction and all three creation methods run the same structural checks on the initial signers. **On-chain prediction needs verifier code on that chain.** The checks make no verifier calls. They cannot establish key format, possession, future availability or support for another transport. The [example verifiers](src/examples/Verifiers.sol) use a 20-byte ECDSA address or the 36-byte leanSPHINCS `P || root`. A custom verifier only needs the [ERC-7913](https://eips.ethereum.org/EIPS/eip-7913) verifier ABI.
 
 | Route | Fresh proxy | Existing proxy |
 | --- | --- | --- |
 | `factory.create(initial, nonce)` | Anyone can deploy. Bootloader stays installed with the original list and update nonce zero. No signature, setup or execution. | Returns the same address without calling or resetting it, even after rotation or migration. The initial list must still pass validation. |
-| `factory.createAccount(initial, nonce, calls, signature)` | Deploy and authorize the entire ordered call list in the same transaction. | Reverts. Use the proxy directly with its current authority. |
-| Signed ERC-4337 and Frames adapters | Same CREATE2 issuer, same list and fresh-only signed flow. The adapter is the signed route. | Direct calls to the creation methods revert. EntryPoint v0.9 skips initCode if code exists. Omit the Frames deploy frame for an installed account. |
+| `factory.createAndMigrateWithSig(initial, nonce, updates, signatures)` | Deploy and apply the ordered updates with packed ERC-7913 signatures. | Reverts. Use the proxy directly with its current authority. |
+| `factory.createAndMigrateWithClaim(initial, nonce, updates)` | Deploy and apply the same updates with explicit claims over the same digest. | Reverts. Use the proxy directly with its current authority. |
+| ERC-4337 and Frames adapters | Forward either method to the same CREATE2 issuer. The adapter is the authorized route. | Direct calls to the creation methods revert. EntryPoint v0.9 skips initCode if code exists. Omit the Frames deploy frame for an installed account. |
 
 Permissionless deployment can precede a wallet's prepared first-use request. A proxy still running Bootloader has no transport hooks. In this case obtain a direct `execute` approval bound to the relayer, install the wallet and submit a fresh request without deployment. The relayer cannot use the old adapter-bound signature. See [the regression test](test/SignerPolicy.t.sol).
 
@@ -97,7 +98,8 @@ CREATE2 excludes the route, destination, setup, approvals and application calls.
 | `checkSigners((address,bytes)[])` | `0x76429de9` |
 | `getAddress((address,bytes)[],uint256)` | `0x8ddbe1b0` |
 | `create((address,bytes)[],uint256)` | `0xa5920159` |
-| `createAccount((address,bytes)[],uint256,bytes[],bytes)` | `0xd9ffa247` |
+| `createAndMigrateWithSig((address,bytes)[],uint256,bytes[],bytes)` | `0xafc36a41` |
+| `createAndMigrateWithClaim((address,bytes)[],uint256,bytes[])` | `0x9cf2df6d` |
 | `execute(bytes32,bytes)` | `0xe9ae5c53` |
 | `supportsExecutionMode(bytes32)` | `0xd03c7914` |
 | `setSigners((address,bytes)[],bytes[])` | `0x5c7ba10f` |
@@ -108,26 +110,26 @@ CREATE2 excludes the route, destination, setup, approvals and application calls.
 | `initializeSponsored4337((address,bytes)[],bytes)` on Account7702 | `0xde10cfd6` |
 | `sponsoredSetupHash(address,(address,bytes)[])` on Account7702 | `0x51d6e661` |
 
-The factory, adapters, Bootloader and AccountModular retain their public interfaces and signing types. **The CREATE2 addresses change.** Recompute the proxy, verifying contract and signatures for this build. Existing deployments retain their code.
+The factory and both adapters split first use into separate signature and claim methods. Bootloader and AccountModular retain their ERC-7821 interfaces and signing types. **The CREATE2 addresses change.** Recompute the proxy, verifying contract and signatures for this build. Existing deployments retain their code.
 
 The [lean-account factory](https://github.com/kassandraoftroy/lean-account/blob/ca49df9ac318c22b37acd0c1e9204a14376f80eb/src/UniversalAccountFactory.sol) uses the same salt and empty initialization data. Equal addresses also require the same issuer, proxy creation code, initial implementation and ordered verifier/key bytes. The table uses deployment nonce zero and compares the previous build at `2c95d19` with this one.
 
 | Address | `2c95d19` | Current build |
 | --- | --- | --- |
-| Factory | `0xA1DcE04c611C69365FA93d7eAC3acfe82A1328E8` | `0x5e764df2B1Fe7235530c24D5D4f3e370B6B31967` |
-| Bootloader | `0x2a98f8e01A3703E4b37df0882811c315FE4372ee` | `0x386200C086a671143F988ea4A219f16427097992` |
-| ECDSA proxy | `0x2d0bC8F59a68c08da3420CC3cD20ca4D19810071` | `0x2627A03Fc5c53a0DC1F460dc3Fdf1d0f87A0e2b4` |
-| SPHINCS proxy | `0xB070aF17B5102d142748D7ABbea190B557e7C33f` | `0xd2fdC034C93763Ed7B79Be54427eF7fe85068793` |
+| Factory | `0xA1DcE04c611C69365FA93d7eAC3acfe82A1328E8` | `0xa6E9c41Adab5F66d7EFfE5104596468C2f910429` |
+| Bootloader | `0x2a98f8e01A3703E4b37df0882811c315FE4372ee` | `0xE08E5AE04dBce62E444340309f97F66D106A8EC9` |
+| ECDSA proxy | `0x2d0bC8F59a68c08da3420CC3cD20ca4D19810071` | `0xf094f5a9D1AB7163bDf65B1735ffB0aF1596d38D` |
+| SPHINCS proxy | `0xB070aF17B5102d142748D7ABbea190B557e7C33f` | `0xC77C53B830FB45Da1ef029d7B3d9872a42D3537C` |
 | AccountModular | `0x9AFD1B1e3897790cFd3c83C5E221bdA6957614E7` | `0xB41d7dFf0E3D512e59282bc379b4f68c5d5aa1aE` |
 | Account7702 | — | `0xf1D84b7013C4312Bf129d413FeA6c8dc26eA18eA` |
 | Transport4337 | `0x27aBbf3447f0B74c111dA943C0995Cc252cA1a3A` | `0x1A3b3bDf3bb9B459b888eb69F597761D18D87431` |
 | Transport7710 | `0x5766Ca2C9993E739c8D6d54e586125E83B76A76e` | `0x5766Ca2C9993E739c8D6d54e586125E83B76A76e` |
 | FrameClaims | `0x9c49331b1c3F7A71080dBcbBf054e1010C734A7f` | `0x2Ba43bB562105958f395690F3E592ceeeBeC8a6D` |
 | TransportFrames | `0x8E41a0e3A4038B5b03C57300b6c1BecfF2C57d67` | `0xE4766E21Cfb373954e76f067ad78A065358A5741` |
-| Factory4337 | `0x25027934A51423aC638a591b46A03B40A9Ae7179` | `0x146e19Fe780f83C4447E26E908acF558ee2F32B8` |
-| FactoryFrames | `0xC2f66a78C0F12Fdda77ff7C36eFBBF0E473815a8` | `0xB0B5EF7919EF6D0E23374fc000f1D7F170185312` |
+| Factory4337 | `0x25027934A51423aC638a591b46A03B40A9Ae7179` | `0x9B83B7cb67b22af692f66A14402d013d2c9045C0` |
+| FactoryFrames | `0xC2f66a78C0F12Fdda77ff7C36eFBBF0E473815a8` | `0x1fbf75a3153bD6A333BEd3aef7eb1DD43D03057b` |
 
-In the [ordered fixtures](src/examples/vectors.json), ECDSA followed by leanSPHINCS predicts `0x3a9D800d3cfd6Faf2Ad57ba7A1c48540C3155F0A`. Reversing those same pairs predicts `0x3285a325cdCE6B373f53A106Ed9284a34850003c`. The repeated 36-byte key in these address fixtures illustrates encoding. [Hybrid authorization tests](test/OrderedSigners.t.sol) generate real keys and signatures.
+In the [ordered fixtures](src/examples/vectors.json), ECDSA followed by leanSPHINCS predicts `0x828cF3021C4309FB510Ab3C539aCb23415126D6a`. Reversing those same pairs predicts `0xC1288A14f0Ad94676dB96e5eC6714ce07abd797f`. The repeated 36-byte key in these address fixtures illustrates encoding. [Hybrid authorization tests](test/OrderedSigners.t.sol) generate real keys and signatures.
 
 ### ERC-7821 signed updates
 
@@ -150,7 +152,7 @@ Each signed request requires an update. The signed authority includes `updateNon
 
 #### Bootloader
 
-Call `factory.createAccount(initial, nonce, updates, authorization)` for an authorized first use. The factory builds the above payload with its original caller as `route` and an empty application batch. The proxy verifies all signers active before the first update over one ordered request.
+For first use, call `createAndMigrateWithSig` or `createAndMigrateWithClaim`. Both take the same ordered `bytes[] updates`, including a standalone rotation that leaves the proxy on Bootloader. The factory builds the ERC-7821 payload with its caller as `route` and an empty application batch. All signers active before the first update approve the entire request.
 
 | Allowed calls | Result | Nonce change |
 | --- | --- | ---: |
@@ -164,7 +166,7 @@ Only the proxy itself can call `setSigners` and `migrate(address,bytes)`. Migrat
 
 #### Explicit update claims
 
-As in [lean-account PR #8](https://github.com/kassandraoftroy/lean-account/pull/8), a signature bundle and native claims can authorize the same digest. Here that digest is the existing EIP-712 `Execute` below. Set the Bootloader authorization bytes to exactly `0x01` in `createAccount` or `opData`. The one-byte marker cannot encode a signature bundle. Invalid signatures never fall back to claims.
+As in [lean-account PR #8](https://github.com/kassandraoftroy/lean-account/pull/8), a signature bundle and native claims can authorize the same digest. Here that digest is the existing EIP-712 `Execute` below. On first use, `createAndMigrateWithClaim(initial, nonce, updates)` supplies the claim marker internally. It takes no signature argument. For an existing Bootloader proxy, set `opData.authorization` to exactly `0x01`. The signature method rejects this marker even when valid claims exist.
 
 Every current credential must resolve to a distinct, nonzero verifier/key claim over this digest. A proof over the relay transaction alone fails. The same route, pre-update authority, ordered calls and new-key possession proofs apply to rotation, migration and the combined operation. Bootloader only reads claims. It does not validate a Frames transaction, approve payment or run a sender frame.
 
@@ -220,7 +222,7 @@ const proof = await successor.signTypedData(domain, accept, {
 });
 const rotate = bootInterface.encodeFunctionData("setSigners", [next, ["0x", proof]]);
 const signed = await approval([owner, coOwner], before, [rotate]);
-await (await factory.createAccount(initial, 0, [rotate], signed)).wait();
+await (await factory.createAndMigrateWithSig(initial, 0, [rotate], signed)).wait();
 
 const init = modularInterface.encodeFunctionData("activate", [nextHash, []]);
 const migrate = bootInterface.encodeFunctionData("migrate(address,bytes)", [implementation, init]);
@@ -229,7 +231,7 @@ const sig = await approval([owner, successor], current, [migrate]);
 await (await boot.execute(mode, encode([], route, [migrate], sig))).wait();
 ```
 
-For a single transaction, use `approval([owner, coOwner], before, [rotate, migrate])` and supply both calls to `createAccount` with the same deployment nonce. To deploy without any approvals, call `factory.create(initial, nonce)` and submit the signed rotation directly on the proxy at update nonce zero. For ERC-4337, sign the installation first with the adapter route, then build and independently sign the UserOp as in the [hybrid test](test/OrderedSigners.t.sol).
+For a single transaction, use `approval([owner, coOwner], before, [rotate, migrate])` and supply both calls to `createAndMigrateWithSig` with the same deployment nonce. To deploy without any approvals, call `factory.create(initial, nonce)` and submit the signed rotation directly on the proxy at update nonce zero. For ERC-4337, sign the installation first with the adapter route, then build and independently sign the UserOp as in the [hybrid test](test/OrderedSigners.t.sol).
 
 **Review the destination's effective authority before signing.** The [compatibility checks](#implementation-changes) preserve signer storage and nonce continuity. They cannot guarantee how a destination will use the inherited keys. A permissive fallback can accept incorrect setup bytes.
 
@@ -288,7 +290,7 @@ An existing EOA can delegate to [Account7702](src/examples/Account7702.sol) with
 
 ### ERC-4337
 
-The [factory adapter](src/examples/transports/FactoryAdapters.sol) accepts the configured SenderCreator. Sign the Bootloader calls with the adapter as `route`, build `initCode = adapter[20] || abi.encodeCall(FactoryAdapter.createAccount, (initial, nonce, calls, signature))`, then sign the UserOp using the installed authority. The account has no scheme-specific retirement policy. Choose credentials suitable for every required signature. Nonces cannot prevent exposure from dropped transactions, orphaned blocks or use on other chains.
+The [factory adapter](src/examples/transports/FactoryAdapters.sol) accepts the configured SenderCreator. Sign the Bootloader calls with the adapter as `route`, build `initCode = adapter[20] || abi.encodeCall(FactoryAdapter.createAndMigrateWithSig, (initial, nonce, updates, signatures))`, then sign the UserOp using the installed authority. The account has no scheme-specific retirement policy. Choose credentials suitable for every required signature. Nonces cannot prevent exposure from dropped transactions, orphaned blocks or use on other chains.
 
 All current signers approve an ordinary UserOp over `Execution(bytes32 state,bytes32 userOpHash)`. For an update, use the proxy's `validationUpdateHash(userOpHash, change)` and encode `"BL01" || uint32_be(change.length) || change || framedSignatures`. The approval covers the entire `executeUpdates` call and the UserOp hash. Use empty `callData` for an update alone, including when removing ERC-4337 through itself.
 
@@ -386,15 +388,15 @@ The [benchmark](script/measure-first-use.sh) replays signed first-use transactio
 
 | First use | Signatures | initCode bytes | ABI UserOp bytes | handleOps bytes | Receipt gas | Change from `2c95d19` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ECDSA | 2 | 1,112 | 2,048 | 2,148 | 647,733 | +7,019 |
-| SPHINCS | 2 | 6,712 | 13,216 | 13,316 | 1,088,153 | +7,519 |
+| ECDSA | 2 | 1,112 | 2,048 | 2,148 | 648,212 | +7,498 |
+| SPHINCS | 2 | 6,712 | 13,216 | 13,316 | 1,090,305 | +9,671 |
 
 The factory still builds the ERC-7821 envelope internally, so first-use UserOp sizes are unchanged. Each framed signature is 67 bytes for ECDSA or 5,648 bytes for SPHINCS. The SPHINCS UserOp exceeds the [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562) 8,192-byte limit.
 
 | Contract | Runtime bytes | Change from `2c95d19` |
 | --- | ---: | ---: |
 | Bootloader | 7,779 | +696 |
-| BootloaderFactory | 3,477 | +303 |
+| BootloaderFactory | 3,662 | +488 |
 | AccountModular | 21,170 | +2,257 |
 | Account7702 | 20,259 | New |
 | Transport4337 | 5,472 | +140 |
@@ -402,4 +404,4 @@ The factory still builds the ERC-7821 envelope internally, so first-use UserOp s
 | Transport7710 | 2,985 | 0 |
 | TransportFrames | 834 | 0 |
 | FrameClaims | 2,771 | +449 |
-| Each factory adapter | 1,006 | 0 |
+| Each factory adapter | 1,251 | +245 |

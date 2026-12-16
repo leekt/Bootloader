@@ -56,7 +56,8 @@ contract FirstUseCosts is AccountSetup {
         bytes memory init = abi.encodePacked(
             address(adapter4337),
             abi.encodeCall(
-                FactoryAdapter.createAccount, (_list(initial), 0, _migration(implementation, setup), signature)
+                FactoryAdapter.createAndMigrateWithSig,
+                (_list(initial), 0, _migration(implementation, setup), signature)
             )
         );
         vm.deal(sender, 5 ether);

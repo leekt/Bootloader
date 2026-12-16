@@ -22,7 +22,8 @@ contract SignerInstallationTest is AccountSetup {
         bytes32 digest = _installationHash(address(this), initial, implementation, setup);
         bytes memory raw = _customSignature(initial.key, digest);
         vm.startStateDiffRecording();
-        address deployed = issuer.createAccount(_list(initial), 0, _migration(implementation, setup), _pack(raw));
+        address deployed =
+            issuer.createAndMigrateWithSig(_list(initial), 0, _migration(implementation, setup), _pack(raw));
         VmSafe.AccountAccess[] memory trace = vm.stopAndReturnStateDiff();
         uint256 calls;
         for (uint256 i; i < trace.length; ++i) {
@@ -44,7 +45,7 @@ contract SignerInstallationTest is AccountSetup {
         Signer memory custom = Signer(new StandardOnly(), abi.encodePacked(owner));
         bytes memory setup = _activate(custom);
         bytes32 digest = _installationHash(address(this), custom, implementation, setup);
-        address second = issuer.createAccount(
+        address second = issuer.createAndMigrateWithSig(
             _list(custom), 0, _migration(implementation, setup), _pack(_customSignature(custom.key, digest))
         );
         assertNotEq(second, proxy);
@@ -67,11 +68,13 @@ contract SignerInstallationTest is AccountSetup {
         for (uint256 i; i < 6; ++i) {
             _invalidResponse(address(ecdsaVerifier), i);
             vm.expectRevert(Bootloader.InvalidSignature.selector);
-            issuer.createAccount(_list(initial), 0, _migration(implementation, initData), approval);
+            issuer.createAndMigrateWithSig(_list(initial), 0, _migration(implementation, initData), approval);
             assertEq(proxy.code.length, 0);
             vm.clearMockedCalls();
         }
-        assertEq(issuer.createAccount(_list(initial), 0, _migration(implementation, initData), approval), proxy);
+        assertEq(
+            issuer.createAndMigrateWithSig(_list(initial), 0, _migration(implementation, initData), approval), proxy
+        );
     }
 
     function _invalidResponse(address verifier, uint256 index) private {
@@ -131,14 +134,14 @@ contract SignerInstallationTest is AccountSetup {
             vm.expectRevert(reason);
             issuer.create(_list(initial), 0);
             vm.expectRevert(reason);
-            issuer.createAccount(_list(initial), 0, new bytes[](0), "");
+            issuer.createAndMigrateWithSig(_list(initial), 0, new bytes[](0), "");
             return;
         }
         address predicted = issuer.getAddress(_list(initial), 0);
         bytes memory setup = _activate(initial);
         bytes memory approval = _sig(OWNER_KEY, _installationHash(address(this), initial, implementation, setup));
         vm.expectRevert(reason);
-        issuer.createAccount(_list(initial), 0, _migration(implementation, setup), approval);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(implementation, setup), approval);
         assertEq(predicted.code.length, 0);
     }
 
@@ -147,7 +150,7 @@ contract SignerInstallationTest is AccountSetup {
         bytes memory setup = _activate(initial);
         bytes memory sig = _approval(address(this), implementation, setup);
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, _migration(implementation, setup), bytes.concat(sig, sig));
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(implementation, setup), bytes.concat(sig, sig));
         assertEq(proxy.code.length, 0);
     }
 
@@ -179,7 +182,7 @@ contract SignerInstallationTest is AccountSetup {
         bytes memory approval =
             _sig(OTHER_KEY, _bootHash(issuer.getAddress(_list(initial), 0), address(this), initial, 0, calls));
         vm.expectRevert(abi.encodeWithSelector(AccountAuth.InvalidProof.selector, 0));
-        issuer.createAccount(_list(initial), 0, calls, approval);
+        issuer.createAndMigrateWithSig(_list(initial), 0, calls, approval);
         address predicted = issuer.getAddress(_list(initial), 0);
         assertEq(predicted.code.length, 0);
         assertEq(vm.getNonce(predicted), 0);

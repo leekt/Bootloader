@@ -169,7 +169,8 @@ for contract in Bootloader.sol/IUpdateClaims FrameClaims.sol/FrameClaims; do
 done
 jq -e '.methodIdentifiers | length == 1' out/Bootloader.sol/IUpdateClaims.json >/dev/null
 create='{
-  "createAccount((address,bytes)[],uint256,bytes[],bytes)":"d9ffa247"
+  "createAndMigrateWithSig((address,bytes)[],uint256,bytes[],bytes)":"afc36a41",
+  "createAndMigrateWithClaim((address,bytes)[],uint256,bytes[])":"9cf2df6d"
 }'
 jq -e --argjson create "$create" '
   .methodIdentifiers == ($create + {
