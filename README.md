@@ -77,13 +77,13 @@ Permissionless deployment can precede a wallet's prepared first-use request. Bar
 
 ### Shared signer storage
 
-[KeyConfig.Layout](src/auth/KeyConfig.sol) matches [Kassandra's PR #3](https://github.com/kassandraoftroy/lean-account/blob/0eac2ec1870054362d0d317db009ece75614141a/src/IPortableAccountCore.sol). The ERC-7201 root `leanaccount.storage.LeanAccount` is `0x5c08e982f7811d8b28e0836222868ad6f68ac86c2eb628c4952fc30085a29b00`. Its first word is the array length. Each pair uses two words starting at `keccak256(abi.encode(root))`, with Solidity's short or long `bytes` representation. The uint256 update nonce is at `root + 1`. Activation, module routes and EntryPoint nonces remain separate. [The independent reader](test/PortableLayout.t.sol) checks both key sizes against raw storage.
+[KeyConfig.Layout](src/auth/KeyConfig.sol) matches [Kassandra's PR #3](https://github.com/kassandraoftroy/lean-account/blob/0eac2ec1870054362d0d317db009ece75614141a/src/IPortableAccountCore.sol). The ERC-7201 root `leanaccount.storage.LeanAccount` is `0x5c08e982f7811d8b28e0836222868ad6f68ac86c2eb628c4952fc30085a29b00`. Its first word is the array length. Each pair uses two words starting at `keccak256(abi.encode(root))`, with Solidity's short or long `bytes` representation. The uint256 update nonce is at `root + 1`, the portable nonce at `root + 2`, the signer root at `root + 3` and the last synced home block at `root + 4`. Activation, module routes and EntryPoint nonces remain separate. [The independent reader](test/PortableLayout.t.sol) checks both key sizes against raw storage.
 
 `signers()` returns the full ordered list. `updateNonce()` starts at zero. Rotation, migration and each runtime transport change consume one nonce apiece. Rotation followed by migration consumes two. An implementation-only switch preserves the native list. `checkSigners(list)` on the native **implementation** validates a proposed list and returns the namespace. It rejects calls through a proxy. It makes no statement about a transport's support for those credentials.
 
 **Fresh deployments only.** The old singleton and separate update nonce slots are never read or imported. Upgrading an existing singleton proxy in place would leave the new layout uninitialized. Existing bytecode and proxies keep their original behavior. This PoC supplies no conversion. Neither signatures nor deterministic addresses carry over from the old encoding.
 
-CREATE2 excludes the route, destination, setup, approvals and application calls. Rotation changes authority only on the chain where it executes. On an [undeployed chain](test/UndeployedChain.t.sol), the original list still controls first use, even at a funded address. Choose keys you can protect for that entire period. The examples cover an [offline PQ key](test/PqRoot.t.sol), a [native ECDSA and PQ list](test/OrderedSigners.t.sol) and a [composite AllOfVerifier credential](test/AllOfRoot.t.sol). A composite credential has its own key and signature format and a different address from a native two-entry list.
+CREATE2 excludes the route, destination, setup, approvals and application calls. A local rotation changes authority only on the chain where it executes. A [portable update](#portable-updates) can replay on other chains. On an [undeployed chain](test/UndeployedChain.t.sol), the original list still controls first use, even at a funded address. Choose keys you can protect for that entire period. The examples cover an [offline PQ key](test/PqRoot.t.sol), a [native ECDSA and PQ list](test/OrderedSigners.t.sol) and a [composite AllOfVerifier credential](test/AllOfRoot.t.sol). A composite credential has its own key and signature format and a different address from a native two-entry list.
 
 ### ABI and address changes
 
@@ -108,17 +108,17 @@ Matching the [reference issuer recipe](https://github.com/kassandraoftroy/lean-a
 
 | Address | `cb1e0bd` | Current build |
 | --- | --- | --- |
-| Factory | `0x31A25E7c75E03bE64635c05f7C604B4D7539f06B` | `0xA1DcE04c611C69365FA93d7eAC3acfe82A1328E8` |
-| Bootloader | `0x578b7E68A065a6dE4fEE19DFAb6593fF66CaeB6B` | `0x2a98f8e01A3703E4b37df0882811c315FE4372ee` |
-| ECDSA proxy | `0x0F76ca8e2c6B8Bdc9418ae5fb03fc5798b1c7B7E` | `0x2d0bC8F59a68c08da3420CC3cD20ca4D19810071` |
-| SPHINCS proxy | `0x199EDbf43Da7a5179471A6A9D25393136989af8C` | `0xB070aF17B5102d142748D7ABbea190B557e7C33f` |
-| AccountModular | `0xD5656743A650b1449d8e22Ec7535cEf32CB01d32` | `0x9AFD1B1e3897790cFd3c83C5E221bdA6957614E7` |
+| Factory | `0x31A25E7c75E03bE64635c05f7C604B4D7539f06B` | `0xd4A670ECFcD88Bc2347B658B6DCeF505DAe5919f` |
+| Bootloader | `0x578b7E68A065a6dE4fEE19DFAb6593fF66CaeB6B` | `0x1dc40e4e30a6659A6744cB6e5d307D61D98379eb` |
+| ECDSA proxy | `0x0F76ca8e2c6B8Bdc9418ae5fb03fc5798b1c7B7E` | `0xF45FB73A58FcCE83912Bf095107592EE10DA9f0e` |
+| SPHINCS proxy | `0x199EDbf43Da7a5179471A6A9D25393136989af8C` | `0xB6F59891062A767c4B2724407b2142421c735009` |
+| AccountModular | `0xD5656743A650b1449d8e22Ec7535cEf32CB01d32` | `0x8f92670Aa61C9FC4158b4464290C2033C3FEE83A` |
 | Transport4337 | `0x9242697c19dFAFa8035E491f23A534bc27e0834E` | `0x27aBbf3447f0B74c111dA943C0995Cc252cA1a3A` |
 | Transport7710 | `0x5766Ca2C9993E739c8D6d54e586125E83B76A76e` | `0x5766Ca2C9993E739c8D6d54e586125E83B76A76e` |
-| Factory4337 | `0x994421c806C9a67918Fa90DD82a6012ff42CB0EE` | `0x25027934A51423aC638a591b46A03B40A9Ae7179` |
-| FactoryFrames | `0xcB46B871beecf201056e034A10D2Ed77A916C311` | `0xC2f66a78C0F12Fdda77ff7C36eFBBF0E473815a8` |
+| Factory4337 | `0x994421c806C9a67918Fa90DD82a6012ff42CB0EE` | `0x58b0DF0A7Ae24B442112761172F03990C39B3B01` |
+| FactoryFrames | `0xcB46B871beecf201056e034A10D2Ed77A916C311` | `0x4F8119e2E891b6f7129B4E77c0D8baF295D41d75` |
 
-In the [ordered fixtures](src/examples/vectors.json), ECDSA followed by leanSPHINCS predicts `0x681C7fEe3dd36692D3ed888963cd635F0C488cf2`. Reversing those same pairs predicts `0x892D5014F78e4f750d8cBF0542005481f5a7Be20`. The repeated 36-byte key in these address fixtures illustrates encoding. [Hybrid authorization tests](test/OrderedSigners.t.sol) generate real keys and signatures.
+In the [ordered fixtures](src/examples/vectors.json), ECDSA followed by leanSPHINCS predicts `0xDE6d11AC147787c49d244A52690339690D4ca2fb`. Reversing those same pairs predicts `0x0bda084670F670fBEC7D0F6Af5331766d74c468F`. The repeated 36-byte key in these address fixtures illustrates encoding. [Hybrid authorization tests](test/OrderedSigners.t.sol) generate real keys and signatures.
 
 ### ERC-7821 signed updates
 
@@ -266,6 +266,18 @@ The [destination tests](test/Destinations.t.sol) exercise first use and validati
 
 Both two-key Bunker examples deliberately grant **either key** authority. The Bootloader has no one-time key policy. Use fresh signing streams for each chain. The tests exercise these policies locally.
 
+### Portable updates
+
+An account brings its home-chain signers to another chain in one of two ways. Anyone can submit either one to the proxy, on Bootloader or on the installed wallet. A UserOp, a Frames transaction or a plain call can carry it. Both are plain calls next to the ERC-7821 `execute` route. They need no relayer, because the proof or the signed update is the whole authorization.
+
+**Storage-proof sync.** Ethereum is the home chain. Every list change writes `signerRoot() = keccak256(abi.encode(signers))` to one storage word at `root + 3`. `syncFromHome(header, accountProof, rootProof, homeSigners)` checks the header against the newest Ethereum block that [HomeHeaders](src/examples/HomeHeaders.sol) reports on this chain, then walks the `eth_getProof` account and storage proofs for this address to that word. The submitted list must hash to the proven root. The sync only moves forward: it needs a block newer than the last synced one, and it advances `portableNonce`, so every signed update prepared before it stops applying. HomeHeaders has one CREATE2 address on every chain. On OP Stack chains it reads the L1Block predeploy. Elsewhere it reports no home block, so sync reverts there and only signed updates apply.
+
+**Signed update.** `applyPortableUpdate(update, signatures, keyProofs)` applies a rotation, a migration or both. The update names its chain (`chainId`, or zero for every chain) and the state it replaces (`replaces`, which must equal `portableState()` = `keccak256(abi.encode(implementation, portableNonce, signers))`). Both are inside the signed EIP-712 digest. Every current signer approves the digest, and every new signer proves possession over the same digest. Each update advances `portableNonce` once. Local updates and transport changes advance only `updateNonce`.
+
+A wallet can compute the whole signed history offline, because the state before each step is known. A replayed, reordered or older step reverts, even after a rotation back to an earlier list. A local rotation or a local first migration stops the signed chain on that chain. A migration initializer must be accepted by `isPortableSetup(selector)` on the destination, so payments and other app calls stay local.
+
+Signatures alone cannot revoke the initial list on a chain that has not imported the history: a leaked initial key can sign a different history and apply it first ([test](test/PortableHistory.t.sol)). A later storage-proof sync overrides a forked signer list, because it adopts the home root whatever the local state is ([test](test/HomeSync.t.sol)). It cannot undo a migration: once the leaked key installs code without `syncFromHome`, the sync reverts and the funds are gone ([test](test/LeakedInitialKey.t.sol)). The proof fixture comes from Anvil via [script/home-proof-fixture.sh](script/home-proof-fixture.sh).
+
 ## Protocol behavior
 
 ### ERC-4337
@@ -367,16 +379,16 @@ The [benchmark](script/measure-first-use.sh) replays signed first-use transactio
 
 | First use | Signatures | initCode bytes | ABI UserOp bytes | handleOps bytes | Receipt gas | Change from `cb1e0bd` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ECDSA | 2 | 1,112 | 2,048 | 2,148 | 640,714 | +6,244 |
-| SPHINCS | 2 | 6,712 | 13,216 | 13,316 | 1,080,634 | +18,614 |
+| ECDSA | 2 | 1,112 | 2,048 | 2,148 | 666,525 | +32,055 |
+| SPHINCS | 2 | 6,712 | 13,216 | 13,316 | 1,106,015 | +43,995 |
 
 The factory builds the ERC-7821 envelope internally, so the first-use UserOp sizes are unchanged. For a direct relay on Bootloader the new envelope adds 224 calldata bytes for the same updates and signatures. Each framed signature is 67 bytes for ECDSA or 5,648 bytes for SPHINCS. The SPHINCS UserOp exceeds the [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562) 8,192-byte limit.
 
 | Contract | Runtime bytes | Change from `cb1e0bd` |
 | --- | ---: | ---: |
-| Bootloader | 7,083 | +1,128 |
+| Bootloader | 13,106 | +7,151 |
 | BootloaderFactory | 3,174 | +222 |
-| AccountModular | 18,913 | +3,376 |
+| AccountModular | 22,690 | +7,153 |
 | Transport4337 | 5,332 | 0 |
 | Transport1271 | 1,642 | 0 |
 | Transport7710 | 2,985 | 0 |

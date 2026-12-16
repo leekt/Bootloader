@@ -51,11 +51,15 @@ abstract contract AccountAuth is KeyConfig {
                 );
             }
         }
-        _setSigners(next);
-        emit SignerUpdated(++_layout().updateNonce, nextHash);
+        _commitSigners(next);
     }
 
-    function _retained(Signer[] memory current, Signer calldata proposed) private pure returns (bool) {
+    function _commitSigners(Signer[] calldata next) internal {
+        _setSigners(next);
+        emit SignerUpdated(++_layout().updateNonce, keccak256(abi.encode(next)));
+    }
+
+    function _retained(Signer[] memory current, Signer calldata proposed) internal pure returns (bool) {
         bytes32 keyHash = keccak256(proposed.key);
         for (uint256 i; i < current.length; ++i) {
             if (current[i].verifier == proposed.verifier && keccak256(current[i].key) == keyHash) return true;

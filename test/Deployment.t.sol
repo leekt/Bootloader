@@ -24,27 +24,27 @@ contract DeploymentTest is AccountSetup {
 
     function testDeterministicDeploymentVectors() public view {
         // Independently computed with ethers for src/examples/vectors.json.
-        assertEq(address(issuer), 0xA1DcE04c611C69365FA93d7eAC3acfe82A1328E8);
-        assertEq(implementation, 0x9AFD1B1e3897790cFd3c83C5E221bdA6957614E7);
-        assertEq(address(adapter4337), 0x25027934A51423aC638a591b46A03B40A9Ae7179);
-        assertEq(address(adapterFrames), 0xC2f66a78C0F12Fdda77ff7C36eFBBF0E473815a8);
+        assertEq(address(issuer), 0xd4A670ECFcD88Bc2347B658B6DCeF505DAe5919f);
+        assertEq(implementation, 0x8f92670Aa61C9FC4158b4464290C2033C3FEE83A);
+        assertEq(address(adapter4337), 0x58b0DF0A7Ae24B442112761172F03990C39B3B01);
+        assertEq(address(adapterFrames), 0x4F8119e2E891b6f7129B4E77c0D8baF295D41d75);
         assertEq(module4337, 0x27aBbf3447f0B74c111dA943C0995Cc252cA1a3A);
         assertEq(module7710, 0x5766Ca2C9993E739c8D6d54e586125E83B76A76e);
         assertEq(moduleFrames, 0x8E41a0e3A4038B5b03C57300b6c1BecfF2C57d67);
         assertEq(address(claims), 0x9c49331b1c3F7A71080dBcbBf054e1010C734A7f);
-        assertEq(address(core), 0x2a98f8e01A3703E4b37df0882811c315FE4372ee);
+        assertEq(address(core), 0x1dc40e4e30a6659A6744cB6e5d307D61D98379eb);
         assertEq(address(ecdsaVerifier), 0x2d2ABc8a36110D6fF80C1574143A31350F831e73);
         assertEq(address(sphincsVerifier), 0xc926c2a8ca99dC037e3664e25018b3E6fe7c5A13);
-        assertEq(proxy, 0x2d0bC8F59a68c08da3420CC3cD20ca4D19810071);
+        assertEq(proxy, 0xF45FB73A58FcCE83912Bf095107592EE10DA9f0e);
         Signer memory pq =
             Signer(sphincsVerifier, hex"111111111111111111111111111111111111111111111111111111111111111111111111");
-        assertEq(issuer.getAddress(_list(pq), 0), 0xB070aF17B5102d142748D7ABbea190B557e7C33f);
+        assertEq(issuer.getAddress(_list(pq), 0), 0xB6F59891062A767c4B2724407b2142421c735009);
         Signer[] memory hybrid = new Signer[](2);
         hybrid[0] = _ecdsa(owner);
         hybrid[1] = pq;
-        assertEq(issuer.getAddress(hybrid, 0), 0x681C7fEe3dd36692D3ed888963cd635F0C488cf2);
+        assertEq(issuer.getAddress(hybrid, 0), 0xDE6d11AC147787c49d244A52690339690D4ca2fb);
         (hybrid[0], hybrid[1]) = (hybrid[1], hybrid[0]);
-        assertEq(issuer.getAddress(hybrid, 0), 0x892D5014F78e4f750d8cBF0542005481f5a7Be20);
+        assertEq(issuer.getAddress(hybrid, 0), 0x0bda084670F670fBEC7D0F6Af5331766d74c468F);
     }
 
     function testSaltNonceDeploysDistinctAccountsAtUpdateNonceZero() public {

@@ -65,6 +65,10 @@ contract AccountModular is AccountUpdates, BatchExecution, IERC7821, ReentrancyG
         _activation().value = authorityHash();
     }
 
+    function isPortableSetup(bytes4 selector) external pure returns (bool) {
+        return selector == this.activate.selector;
+    }
+
     function initialAuthority() external view returns (bytes32) {
         return _activation().value;
     }
@@ -296,6 +300,9 @@ contract AccountModular is AccountUpdates, BatchExecution, IERC7821, ReentrancyG
             || s == this.updateSigners.selector || s == this.migrate.selector || s == this.signers.selector
             || s == this.checkSigners.selector || s == this.signerHash.selector || s == this.authorityHash.selector
             || s == this.updateNonce.selector || s == this.keyProofHash.selector || s == this.signedUpdateHash.selector
-            || s == this.proxiableUUID.selector;
+            || s == this.proxiableUUID.selector || s == this.isPortableSetup.selector
+            || s == this.applyPortableUpdate.selector || s == this.portableNonce.selector
+            || s == this.portableState.selector || s == this.portableUpdateHash.selector
+            || s == this.signerRoot.selector || s == this.syncFromHome.selector || s == this.syncedHomeBlock.selector;
     }
 }

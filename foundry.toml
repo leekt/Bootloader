@@ -13,7 +13,8 @@ skip = ["src/examples/transports/frames/FrameHelper.yul"]
 # Replay MetaMask's published CREATE2 inputs without compiling its solc 0.8.23 contracts into this project.
 fs_permissions = [
   { access = "read", path = "./lib/delegation-framework/broadcast/DeployDelegationFramework.s.sol/1/run-latest.json" },
-  { access = "read", path = "./lib/delegation-framework/broadcast/DeployCaveatEnforcers.s.sol/1/run-1743424334.json" }
+  { access = "read", path = "./lib/delegation-framework/broadcast/DeployCaveatEnforcers.s.sol/1/run-1743424334.json" },
+  { access = "read", path = "./test/fixtures/home-proofs.json" }
 ]
 remappings = [
   "lib/leekt-bunker/src/:@openzeppelin/contracts/=lib/oz-bunker/contracts/",

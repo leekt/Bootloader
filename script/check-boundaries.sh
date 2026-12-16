@@ -57,6 +57,15 @@ common='{
   "signers()":"46f0975a",
   "updateNonce()":"0feca68a"
 }'
+home='{
+  "applyPortableUpdate((uint256,bytes32,(address,bytes)[],address,bytes),bytes,bytes[])":"f0bf53a4",
+  "portableNonce()":"54663d3b",
+  "portableState()":"82cbcbe6",
+  "portableUpdateHash((uint256,bytes32,(address,bytes)[],address,bytes))":"02840be9",
+  "signerRoot()":"37ae89cb",
+  "syncFromHome(bytes,bytes[],bytes[],(address,bytes)[])":"1302841f",
+  "syncedHomeBlock()":"9082925e"
+}'
 portable=$(jq -cn --argjson common "$common" '$common + {
   "execute(bytes32,bytes)":"e9ae5c53",
   "supportsExecutionMode(bytes32)":"d03c7914"
@@ -78,12 +87,12 @@ for unit in Bootloader AccountModular; do
       and [.outputs[].type] == ["bytes32"])
   ' "out/$unit.sol/$unit.json" >/dev/null
 done
-jq -e --argjson portable "$portable" '
-  .methodIdentifiers == ($portable + {
+jq -e --argjson portable "$portable" --argjson home "$home" '
+  .methodIdentifiers == ($portable + $home + {
     "initializeBootloader((address,bytes)[])":"f230edee"
   }) and all(.abi[]; .type != "fallback" and .type != "receive")
 ' out/Bootloader.sol/Bootloader.json >/dev/null
-updates=$(jq -cn --argjson common "$common" '$common + {
+updates=$(jq -cn --argjson common "$common" --argjson home "$home" '$common + $home + {
   "authorityHash()":"cc882ff2",
   "executeUpdates(uint256,bytes[])":"e5456318",
   "keyProofHash(bytes32,uint256)":"fb29964a",
@@ -100,6 +109,7 @@ jq -e --argjson updates "$updates" --argjson portable "$portable" '
     "executorFor(address)":"76115692",
     "implementation()":"5c60da1b",
     "initialAuthority()":"bcb635fe",
+    "isPortableSetup(bytes4)":"6e926d60",
     "installTransport((address,bytes4[],address))":"51235b34",
     "removeTransport(address)":"353876a9",
     "setTransportExecutor(address,address)":"bc949c4c",
@@ -111,7 +121,7 @@ jq -e --argjson updates "$updates" --argjson portable "$portable" '
 ' out/AccountModular.sol/AccountModular.json >/dev/null
 
 # Only ERC-4337 handles execute. The external ERC-7710 manager uses executeFromExecutor.
-module_sources="$schemes|src/(examples/(AccountModular|AccountUpdates)|Bootloader|auth/(KeyConfig|AccountAuth))"
+module_sources="$schemes|src/(examples/(AccountModular|AccountUpdates)|Bootloader|auth/(KeyConfig|AccountAuth|PortableUpdates))"
 module_methods="$management|proxiableUUID|migrate|setSigner|checkSigners|updateImplementation|updateSigners|executeUpdates|executeWithSignature|signers?\(|authorityHash"
 check_unit Transport1271 Transport1271 "$module_sources|$frames|$aa|$batch|Transport4337|Transport7710|DelegationManager" "$module_methods|$frames|$delegation|^execute"
 check_unit Transport4337 Transport4337 "$module_sources|$frames|Transport7710|Transport1271|EstimateVerifier" "$module_methods|$frames|$delegation"

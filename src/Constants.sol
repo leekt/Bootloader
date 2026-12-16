@@ -16,3 +16,11 @@ bytes32 constant NAME_HASH = keccak256("Bootloader");
 bytes32 constant VERSION_HASH = keccak256("1");
 bytes32 constant EXECUTE_TYPEHASH = keccak256("Execute(bytes32 state,address route,bytes[] calls)");
 bytes32 constant KEY_PROOF_TYPEHASH = keccak256("AcceptKey(bytes32 state,bytes32 nextSigners,uint256 index)");
+bytes32 constant PORTABLE_DOMAIN_TYPEHASH =
+    keccak256("EIP712Domain(string name,string version,address verifyingContract)");
+bytes32 constant PORTABLE_UPDATE_TYPEHASH = keccak256(
+    "PortableUpdate(uint256 chainId,bytes32 replaces,bytes32 nextSigners,address implementation,bytes initData)"
+);
+
+// CREATE2 through 0x4e59b44847b379578588920cA78FbF26c0B4956C with salt 0. test/HomeSync.t.sol deploys it there.
+address constant HOME_HEADERS = 0x3986Fb549b6372b7BcFE137dD64A0A502c99b726;

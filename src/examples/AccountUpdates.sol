@@ -9,11 +9,11 @@ import {ERC165Checker} from "@openzeppelin/contracts/utils/introspection/ERC165C
 import {StorageSlot} from "@openzeppelin/contracts/utils/StorageSlot.sol";
 import {IAccountSigner} from "./IAccountSigner.sol";
 import {ACTIVATION_SLOT} from "./ExampleConstants.sol";
-import {AccountAuth} from "../auth/AccountAuth.sol";
+import {PortableUpdates} from "../auth/PortableUpdates.sol";
 import {Signer} from "../auth/Signer.sol";
 
 /// @dev Signer and implementation updates for the installed account.
-abstract contract AccountUpdates is AccountAuth, IERC1822Proxiable, IERC165, IAccountSigner {
+abstract contract AccountUpdates is PortableUpdates, IERC1822Proxiable, IERC165, IAccountSigner {
     error Unauthorized();
     error InvalidUpdates();
     error BadNonce();
@@ -86,6 +86,18 @@ abstract contract AccountUpdates is AccountAuth, IERC1822Proxiable, IERC165, IAc
     function _upgrade(address next, bytes memory initData, bytes calldata raw) private {
         // The external dispatcher or _runUpdates has already checked the selector.
         require(keccak256(raw[4:]) == keccak256(abi.encode(next, initData)), InvalidUpdates());
+        _upgradeTo(next, initData);
+    }
+
+    function _beforePortableUpdate() internal view override {
+        _idle();
+    }
+
+    function _portableMigrate(address next, bytes calldata initData) internal override {
+        _upgradeTo(next, initData);
+    }
+
+    function _upgradeTo(address next, bytes memory initData) private {
         // An account advertising the signer profile must carry the complete ordered list.
         // Other targets define their own authority through an explicit, signed initializer.
         bool compatible = ERC165Checker.supportsInterface(next, type(IAccountSigner).interfaceId);

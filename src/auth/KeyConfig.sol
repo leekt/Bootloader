@@ -12,6 +12,9 @@ abstract contract KeyConfig is SignerAuth {
     struct Layout {
         Signer[] signers;
         uint256 updateNonce;
+        uint256 portableNonce;
+        bytes32 signerRoot;
+        uint256 syncedHomeBlock;
     }
 
     function _layout() internal pure returns (Layout storage config) {
@@ -26,7 +29,14 @@ abstract contract KeyConfig is SignerAuth {
         return _layout().signers;
     }
 
+    /// @notice One slot that a storage proof on another chain can read.
+    function signerRoot() public view returns (bytes32) {
+        return _layout().signerRoot;
+    }
+
     function _setSigners(Signer[] memory next) internal virtual {
-        _layout().signers = next;
+        Layout storage config = _layout();
+        config.signers = next;
+        config.signerRoot = keccak256(abi.encode(next));
     }
 }

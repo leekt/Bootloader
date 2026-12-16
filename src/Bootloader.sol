@@ -6,11 +6,11 @@ import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {IERC7821} from "@openzeppelin/contracts/interfaces/draft-IERC7821.sol";
 import {BATCH_OPDATA_MODE, EXECUTE_TYPEHASH} from "./Constants.sol";
 import {Call, UpdateExecution} from "./IPortableAccount.sol";
-import {AccountAuth} from "./auth/AccountAuth.sol";
+import {PortableUpdates} from "./auth/PortableUpdates.sol";
 import {Signer, SignerLib} from "./auth/Signer.sol";
 
 /// @notice A proxy can rotate its signer list here until it installs a destination account.
-contract Bootloader is AccountAuth, IERC7821 {
+contract Bootloader is PortableUpdates, IERC7821 {
     address private immutable FACTORY = msg.sender;
     error Unauthorized();
     error InvalidSignature();
@@ -79,6 +79,10 @@ contract Bootloader is AccountAuth, IERC7821 {
     }
 
     function migrate(address implementation, bytes calldata initData) external onlySelf {
+        _portableMigrate(implementation, initData);
+    }
+
+    function _portableMigrate(address implementation, bytes calldata initData) internal override {
         require(initData.length >= 4, InvalidSetup());
         ++_layout().updateNonce;
         _installImplementation(implementation, initData);
