@@ -10,690 +10,614 @@ import {Bootloader} from "../src/Bootloader.sol";
 import {Signer, SignerLib} from "../src/auth/Signer.sol";
 import {AccountAuth} from "../src/auth/AccountAuth.sol";
 import {AccountModular} from "../src/examples/AccountModular.sol";
-import {AccountUpdates} from "../src/examples/AccountUpdates.sol";
 import {Transport4337} from "../src/examples/transports/Transport4337.sol";
 import {TransportFrames} from "../src/examples/transports/frames/TransportFrames.sol";
+import {Eip8141Hash} from "./helpers/Eip8141Hash.sol";
 import {PortableHistoryBase} from "./helpers/PortableHistoryBase.sol";
 import {
-    BootloaderRecoveryProto,
+    HomeStateProof,
     MockExecutionProofVerifier,
-    MockStateProofVerifier,
+    SourceRecord,
+    SourceState,
+    Transition
+} from "./helpers/PortableEvidence.sol";
+import {
+    BootloaderRecoveryProto,
     NoAuthorityVerifier,
     PortableDigestLib,
     PortableRecoveryModule,
     ZeroAuthorityFollower
 } from "./helpers/PortableUpdatePrototypes.sol";
 
-/// @notice Approach 1: Original signed history (unmodified payloads vs explicit opt-in inside original payloads).
-contract PortableHistoryAndApproach1Test is PortableHistoryBase {
-    function testCanonicalSourceHistoryAndFrameSigHashDiffersFromTxId() public {
-        uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
+/// @notice Shared scenario builders for the smaller source histories used by individual tests.
+abstract contract PortableScenarios is PortableHistoryBase {
+    PortableRecoveryModule.Policy internal constant INDEXED = PortableRecoveryModule.Policy.Indexed;
+    PortableRecoveryModule.Policy internal constant STRICT = PortableRecoveryModule.Policy.StrictLocal;
+    PortableRecoveryModule.Policy internal constant RELAXED = PortableRecoveryModule.Policy.Relaxed;
+    PortableRecoveryModule.Policy internal constant SIGNED_ORDER = PortableRecoveryModule.Policy.SignedOrder;
+    PortableRecoveryModule.Policy internal constant SIGS_ONLY = PortableRecoveryModule.Policy.SignaturesOnly;
+    PortableRecoveryModule.Policy internal constant PRIOR_ONLY = PortableRecoveryModule.Policy.PriorOnly;
+    PortableRecoveryModule.Policy internal constant HOME = PortableRecoveryModule.Policy.Home;
 
-        // Step 1: installation approval and UserOp signature are distinct authorizations.
-        assertNotEq(keccak256(h.step1InstallApproval), keccak256(h.step1UserOpSignature));
+    struct RoundTrip {
+        PortableDigestLib.OriginalStep[] steps;
+        SourceRecord[] records;
+    }
 
-        // Step 2: Frames sig_hash differs from RPC transaction ID; proof verifies ONLY against sig_hash.
-        assertNotEq(h.step2FrameSigHash, h.step2FrameTxId);
-        bytes memory frameProof = h.originalSteps[1].proofs;
-        uint8 v = uint8(frameProof[0]) + 27;
-        bytes32 r;
-        bytes32 s;
-        assembly ("memory-safe") {
-            let p := add(frameProof, 33)
-            r := mload(p)
-            s := mload(add(p, 32))
+    /// @dev The install record of a source account created with `_direct`, as the publisher would observe it.
+    function _installRecord(bytes memory setup) internal view returns (SourceRecord memory r) {
+        r.chainId = SOURCE_CHAIN_ID;
+        r.account = proxy;
+        r.height = vm.getBlockNumber();
+        r.originalDigest = _installationHash(address(this), _ecdsa(addrA), implementation, setup);
+        r.prior = SourceState(address(core), 0, _list(_ecdsa(addrA)));
+        r.result = _read();
+    }
+
+    /// @notice Source: install V1 with [A], Frames A -> B, Frames B -> A. Every operation carries the opt-in tag
+    /// selected by `opts`. Returns the two rotations and all three observations.
+    function _captureRoundTrip(uint256 blank, HistoryOptions memory opts) internal returns (RoundTrip memory t) {
+        assertTrue(vm.revertToState(blank));
+        _initChain(SOURCE_CHAIN_ID);
+        if (opts.orderedTag) opts.optIn = true;
+        vm.roll(HOME_BLOCK_STEP1);
+        bytes memory setup = _setup(_twoTransports(_aa(), _frames()));
+        _direct(_aa(), _frames());
+        t.records = new SourceRecord[](3);
+        t.steps = new PortableDigestLib.OriginalStep[](2);
+        t.records[0] = _installRecord(setup);
+
+        vm.roll(HOME_BLOCK_STEP2);
+        FrameStep memory ab =
+            _submitFrameUpdate(_single(1, _provenAt(addrB, KEY_B, account.authorityHash())), KEY_A, opts, 1);
+        vm.roll(HOME_BLOCK_STEP3);
+        FrameStep memory ba =
+            _submitFrameUpdate(_single(2, _provenAt(addrA, KEY_A, account.authorityHash())), KEY_B, opts, 2);
+        assertEq(abi.encode(account.signers()), abi.encode(_list(_ecdsa(addrA))));
+        (t.steps[0], t.steps[1]) = (ab.original, ba.original);
+        (t.records[1], t.records[2]) = (ab.record, ba.record);
+        assertTrue(vm.revertToState(blank));
+    }
+
+    function _publish(SourceRecord[] memory records) internal {
+        for (uint256 i; i < records.length; ++i) {
+            execMock.observe(records[i]);
         }
-        (address recSigHash, ECDSA.RecoverError errSig,) = ECDSA.tryRecover(h.step2FrameSigHash, v, r, s);
-        assertEq(uint256(errSig), uint256(ECDSA.RecoverError.NoError));
-        assertEq(recSigHash, addrA);
-        (address recTxId,,) = ECDSA.tryRecover(h.step2FrameTxId, v, r, s);
-        assertNotEq(recTxId, addrA);
+    }
 
-        // Step 3: update committed in validation BEFORE payment; payment succeeded once.
+    function _importOriginal(PortableDigestLib.OriginalStep[] memory steps) internal {
+        PortableRecoveryModule(proxy).importOriginalHistory(steps);
+    }
+
+    function _importDetached(PortableDigestLib.PortableStep[] memory steps) internal {
+        PortableRecoveryModule(proxy).importPortableUpdates(steps);
+    }
+
+    function _sync(HomeStateProof memory p) internal {
+        PortableRecoveryModule(proxy).syncFromHome(p);
+    }
+
+    function _signers(address target) internal view returns (bytes memory) {
+        return abi.encode(AccountModular(payable(target)).signers());
+    }
+
+    function _listOf(address who) internal view returns (bytes memory) {
+        return abi.encode(_list(_ecdsa(who)));
+    }
+
+    function _implOf(address target) internal view returns (address) {
+        return address(uint160(uint256(vm.load(target, ERC1967Utils.IMPLEMENTATION_SLOT))));
+    }
+
+    /// @dev A detached rotation of `from` to [next] at `seq`, signed by `signerKey` with `next`'s portable proof.
+    function _rotation(
+        address impl,
+        uint256 seq,
+        address from,
+        address next,
+        uint256 signerKey,
+        uint256 nextKey,
+        bytes32 scope,
+        uint256[] memory ids
+    ) internal view returns (PortableDigestLib.PortableStep memory) {
+        Signer[] memory prior = _list(_ecdsa(from));
+        return _detached(
+            SourceState(impl, 0, prior),
+            seq,
+            scope,
+            ids,
+            _one(_portableSignersChange(impl, seq, prior, _list(_ecdsa(next)), _keysFor(nextKey), scope, false)),
+            signerKey
+        );
+    }
+
+    function _wrap(PortableDigestLib.PortableStep memory s)
+        internal
+        pure
+        returns (PortableDigestLib.PortableStep[] memory one)
+    {
+        one = new PortableDigestLib.PortableStep[](1);
+        one[0] = s;
+    }
+}
+
+/// @notice The captured source history, signing actions and EIP-8141 identities.
+contract PortableSourceHistoryTest is PortableScenarios {
+    function testSourceHistoryAndSigningActions() public {
+        uint256 blank = vm.snapshotState();
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
         assertTrue(h.step3UpdateCommittedBeforeApp);
         assertTrue(h.step3AppSucceeded);
         assertEq(h.sourcePayments, 1);
         assertEq(h.sourcePaymentTotal, PAYMENT_AMOUNT);
         assertEq(h.sourceMarkerHits, 1);
         assertEq(h.sourceFinalUpdateNonce, 3);
+        assertEq(h.sourceFinalPortableSeq, 3);
+        // Source operations: install approval and UserOp (A), B's AcceptKey and the Frames proof (A), B's UserOp.
+        assertEq(h.originalSignatures, 5);
+        assertEq(h.localSignatures, 0);
+        // Detached approvals: A for step 1, A and B's portable proof for step 2, B for step 3.
+        assertEq(h.detachedSignatures, 4);
+        for (uint256 i; i < 3; ++i) {
+            bytes32 detached = PortableDigestLib.portableUpdateDigest(h.portableSteps[i].update);
+            assertEq(h.records[i].originalDigest, h.originalSteps[i].claimedHash);
+            assertEq(h.portableSteps[i].originalDigest, h.records[i].originalDigest);
+            assertNotEq(detached, h.records[i].originalDigest);
+        }
+
+        CapturedHistory memory d = _captureSourceHistory(blank, _divergentOpts(true));
+        assertEq(d.sourceFinalUpdateNonce, 4);
+        assertEq(d.sourceFinalPortableSeq, 3);
+        assertEq(d.localSignatures, 1);
+        assertEq(d.originalSignatures, 5);
+        assertEq(d.detachedSignatures, 4);
+        assertNotEq(d.sourceAfterStep1Auth, d.sourceAfterTransportAuth);
+        assertEq(d.sourceAfterStep1PortableState, d.sourceAfterTransportPortableState);
+        assertEq(d.originalSteps[1].context.priorUpdateNonce, 2);
+        assertEq(d.sourceFinalPortableState, h.sourceFinalPortableState);
     }
 
-    function testUnmodifiedPayloadsRejectedForMissingCrossChainScopeAndNonDesignatedCalls() public {
+    /// @notice The generic reader reproduces every vector in ethereum/EIPs@7dbd3287
+    /// assets/eip-8141/transaction-hash-vectors.json, copied unchanged into test/fixtures.
+    function testFrameHashesMatchPinnedEip8141Vectors() public view {
+        string memory json = vm.readFile("test/fixtures/eip8141-transaction-hash-vectors.json");
+        uint256[5] memory proofCounts = [uint256(0), 1, 2, 2, 2];
+        for (uint256 i; i < 5; ++i) {
+            string memory at = string.concat("[", vm.toString(i), "]");
+            Eip8141Hash.Hashes memory got =
+                Eip8141Hash.fromRaw(vm.parseJsonBytes(json, string.concat(at, ".rawTransaction")));
+            assertEq(got.sigHash, vm.parseJsonBytes32(json, string.concat(at, ".sigHash")));
+            assertEq(got.witnessHash, vm.parseJsonBytes32(json, string.concat(at, ".witnessHash")));
+            assertEq(got.txHash, vm.parseJsonBytes32(json, string.concat(at, ".txHash")));
+            assertEq(got.proofDigests.length, proofCounts[i]);
+            bytes32[] memory digests = new bytes32[](proofCounts[i]);
+            for (uint256 j; j < proofCounts[i]; ++j) {
+                digests[j] = vm.parseJsonBytes32(json, string.concat(at, ".proofDigests[", vm.toString(j), "]"));
+                assertEq(got.proofDigests[j], digests[j]);
+            }
+            assertEq(Eip8141Hash.txHash(got.sigHash, digests), got.txHash);
+        }
+        // The mixed vector also gives one proof by its bytes: its digest takes the same place.
+        assertEq(
+            keccak256(vm.parseJsonBytes(json, "[2].partial.proofInputs[1].proof")),
+            vm.parseJsonBytes32(json, "[2].proofDigests[1]")
+        );
+    }
+
+    /// @notice Exact equality for the fixture's own Frames transaction, through the same generic reader.
+    function testStep2FrameIdentity() public {
         uint256 blank = vm.snapshotState();
         CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
+        Eip8141Hash.Hashes memory got = Eip8141Hash.fromRaw(h.step2FrameRaw);
+        assertEq(got.sigHash, h.step2FrameSigHash);
+        assertEq(got.txHash, h.step2FrameTxId);
+        assertEq(got.proofDigests.length, 1);
+        assertEq(got.proofDigests[0], keccak256(h.originalSteps[1].proofs));
+        assertEq(got.witnessHash, keccak256(abi.encodePacked(keccak256(h.originalSteps[1].proofs))));
+        assertNotEq(h.step2FrameSigHash, h.step2FrameTxId);
 
-        // 1. Unmodified Bootloader on destination rejects source-chain Step 1 approval (chainId mismatch).
+        // A's proof verifies over sig_hash only.
+        bytes memory proof = h.originalSteps[1].proofs;
+        bytes32 r;
+        bytes32 s;
+        assembly ("memory-safe") {
+            r := mload(add(proof, 33))
+            s := mload(add(proof, 65))
+        }
+        (address signer,,) = ECDSA.tryRecover(h.step2FrameSigHash, uint8(proof[0]) + 27, r, s);
+        assertEq(signer, addrA);
+        (signer,,) = ECDSA.tryRecover(h.step2FrameTxId, uint8(proof[0]) + 27, r, s);
+        assertNotEq(signer, addrA);
+    }
+}
+
+/// @notice Item 1: the same source history (V1 with A via ERC-4337, a source-only transport install, Frames
+/// rotation A -> B, then V2 and one payment in a UserOp) against each verification policy.
+contract OriginalHistoryComparisonTest is PortableScenarios {
+    function testOriginalPayloadWithoutConsentIsMissingScope() public {
+        uint256 blank = vm.snapshotState();
+        uint256 existing = _prepareExistingV1(blank, INDEXED, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(false));
+
+        _enterExisting(existing, h);
+        vm.expectRevert(PortableRecoveryModule.MissingCrossChainScope.selector);
+        _importOriginal(_originalFrom(h.originalSteps, 1));
+
+        _enterFresh(h, INDEXED, false);
+        vm.expectRevert(PortableRecoveryModule.MissingCrossChainScope.selector);
+        BootloaderRecoveryProto(proxy)
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (h.originalSteps)));
+
+        // The unchanged Bootloader rejects the source approval outright: its digest binds the source chain.
         _initChain(DEST_CHAIN_ID);
         PortableDigestLib.BootloaderPayload memory bp =
             abi.decode(h.originalSteps[0].originalPayload, (PortableDigestLib.BootloaderPayload));
         vm.expectRevert(Bootloader.InvalidSignature.selector);
         issuer.createAccount(_list(_ecdsa(addrA)), bp.calls, h.step1InstallApproval);
-        assertEq(proxy.code.length, 0);
+        assertEq(_evidenceHash(h), h.evidenceHash);
+    }
 
-        // 2. Approach 1 importer decodes & verifies signature, then rejects unmodified payloads at Stage 3 (no scope).
-        assertTrue(vm.revertToState(blank));
-        MockExecutionProofVerifier execOracle = _prepareFreshDest(h, DEST_CHAIN_ID);
-        vm.expectRevert(PortableRecoveryModule.MissingCrossChainScope.selector);
-        BootloaderRecoveryProto(proxy)
-            .recoverVia(
-                address(recoveryModule),
-                abi.encodeCall(
-                    PortableRecoveryModule.importOriginalHistory,
-                    (h.originalSteps, true, address(execOracle), true, _destLocalTransports())
-                )
-            );
-        // Same rejection on an existing V1 account starting from checkpoint Step 2 (unmodified Frames tx lacks scope).
-        assertTrue(vm.revertToState(blank));
-        (execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-        PortableDigestLib.OriginalStep[] memory tail = _sliceOriginalFrom1(h.originalSteps);
-        vm.expectRevert(PortableRecoveryModule.MissingCrossChainScope.selector);
-        PortableRecoveryModule(proxy)
-            .importOriginalHistory(tail, true, address(execOracle), true, _destLocalTransports());
+    function testImporterRejectsTamperedAndNonDesignatedSteps() public {
+        uint256 blank = vm.snapshotState();
+        uint256 existing = _prepareExistingV1(blank, INDEXED, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(true));
+        _enterExisting(existing, h);
 
-        // 3. Tampered claimedHash fails Stage 2 (DigestMismatch).
-        tail[0].claimedHash = bytes32(uint256(tail[0].claimedHash) ^ 1);
+        PortableDigestLib.OriginalStep[] memory bad = _originalAt(h.originalSteps, 1);
+        bad[0].claimedHash = bytes32(uint256(bad[0].claimedHash) ^ 1);
         vm.expectRevert(PortableRecoveryModule.DigestMismatch.selector);
-        PortableRecoveryModule(proxy)
-            .importOriginalHistory(tail, true, address(execOracle), true, _destLocalTransports());
+        _importOriginal(bad);
 
-        // 4. Non-designated call (e.g., installTransport inside executeUpdates) fails Stage 1 (NonDesignatedUpdate).
-        PortableDigestLib.OriginalStep[] memory bad = new PortableDigestLib.OriginalStep[](1);
-        bad[0] = tail[0];
+        bad = _originalAt(h.originalSteps, 1);
         PortableDigestLib.FramePayload memory f = abi.decode(bad[0].originalPayload, (PortableDigestLib.FramePayload));
-        f.action = _single(1, _install(_delegation()));
+        f.action = _single(2, _install(_delegation()));
         bad[0].originalPayload = abi.encode(f);
         vm.expectRevert(PortableRecoveryModule.NonDesignatedUpdate.selector);
-        PortableRecoveryModule(proxy).importOriginalHistory(bad, false, address(0), true, _destLocalTransports());
+        _importOriginal(bad);
+        assertEq(_evidenceHash(h), h.evidenceHash);
     }
 
-    function testApproach1OptInFreshChainRecovery() public {
+    /// @notice Reviewed behavior: strict equality between the source and destination update nonces.
+    function testStrictLocalEqualityRejectsDivergentSourceNonce() public {
         uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
-        MockExecutionProofVerifier execOracle = _prepareFreshDest(h, DEST_CHAIN_ID);
+        uint256 existing = _prepareExistingV1(blank, STRICT, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(true));
+        _enterExisting(existing, h);
+        PortableDigestLib.OriginalStep[] memory tail = _originalFrom(h.originalSteps, 1);
+        assertEq(tail[0].context.priorUpdateNonce, 2);
+        assertEq(account.updateNonce(), 1);
+        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
+        _importOriginal(tail);
+        assertEq(_evidenceHash(h), h.evidenceHash);
 
-        // Recover fresh chain using ONLY captured opt-in original history (0 extra signatures, no access to KEY_A).
+        // Without the source-only transport change the same policy recovers.
+        CapturedHistory memory b = _captureSourceHistory(blank, _defaultOpts(true));
+        _enterExisting(existing, b);
+        _importOriginal(_originalFrom(b.originalSteps, 1));
+        _assertRecovered(proxy, b, 1, true);
+    }
+
+    /// @notice DIAGNOSTIC CONTROL. Same opt-in bytes, original source context, raw execution evidence, local
+    /// equality disabled. V2 and B are recovered, but nothing orders the import: portableSeq stays at 1.
+    function testRelaxedEqualityDiagnosticControl() public {
+        uint256 blank = vm.snapshotState();
+        uint256 existing = _prepareExistingV1(blank, RELAXED, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(true));
+        _enterExisting(existing, h);
+        PortableDigestLib.OriginalStep[] memory tail = _originalFrom(h.originalSteps, 1);
+        bytes32 unmodified = keccak256(abi.encode(tail));
+        _importOriginal(tail);
+        assertEq(keccak256(abi.encode(tail)), unmodified);
+        assertEq(h.sourceFinalUpdateNonce, 4);
+        assertEq(account.updateNonce(), 3);
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 1);
+        _assertRecovered(proxy, h, 1, true);
+    }
+
+    /// @notice The reviewed test overwrote priorUpdateNonce with the destination nonce. That is a malformed
+    /// context: the recomputed source digest no longer matches what the source account verified.
+    function testMalformedContextWithDestinationNonce() public {
+        uint256 blank = vm.snapshotState();
+        uint256 existing = _prepareExistingV1(blank, RELAXED, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(true));
+        _enterExisting(existing, h);
+        PortableDigestLib.OriginalStep[] memory forced = _originalFrom(h.originalSteps, 1);
+        forced[0].context.priorUpdateNonce = account.updateNonce();
+        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
+        _importOriginal(forced);
+        assertEq(h.originalSteps[1].context.priorUpdateNonce, 2);
+        assertEq(_evidenceHash(h), h.evidenceHash);
+    }
+
+    /// @notice The missing combination: today's opt-in original signatures, an independent portable sequence
+    /// and finalized source transition evidence (with the index attestation, labeled).
+    function testOriginalSignaturesWithIndexedTransitionEvidence() public {
+        uint256 blank = vm.snapshotState();
+        uint256 existing = _prepareExistingV1(blank, INDEXED, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(true));
+
+        _enterExisting(existing, h);
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 1);
+        _importOriginal(_originalFrom(h.originalSteps, 1));
+        assertEq(h.sourceFinalUpdateNonce, 4);
+        assertEq(account.updateNonce(), 3);
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        assertEq(Transition.state(_target(), 3, account.signers()), h.sourceFinalPortableState);
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterFresh(h, INDEXED, false);
         BootloaderRecoveryProto(proxy)
-            .recoverVia(
-                address(recoveryModule),
-                abi.encodeCall(
-                    PortableRecoveryModule.importOriginalHistory,
-                    (h.originalSteps, true, address(execOracle), true, _destLocalTransports())
-                )
-            );
-
-        // Destination performed local setup (ERC-4337 only) and did NOT replay source initData (no Frames module).
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (h.originalSteps)));
+        assertEq(account.updateNonce(), 3);
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
         assertEq(account.executorFor(EP), module4337);
         assertEq(account.transportFor(TransportFrames.verifyFrame.selector), address(0));
-        assertEq(account.updateNonce(), 3);
+        _assertRecovered(proxy, h, 1, true);
 
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
+        // Baseline history without transport divergence.
+        CapturedHistory memory b = _captureSourceHistory(blank, _defaultOpts(true));
+        _enterExisting(existing, b);
+        _importOriginal(_originalFrom(b.originalSteps, 1));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        _assertRecovered(proxy, b, 1, true);
     }
 
-    function testApproach1OptInPartialV1Recovery() public {
+    /// @notice Today's opt-in bytes commit to the chain scope only. Without an external order they can be
+    /// replayed after the account returns to a previous signer list.
+    function testTodaysOptInBytesCarryNoOrder() public {
         uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
-        (MockExecutionProofVerifier execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
+        uint256 sigsOnly = _prepareExistingV1(blank, SIGS_ONLY, false, true);
+        uint256 relaxed = _prepareExistingV1(blank, RELAXED, false, true);
+        uint256 idxSnap = _prepareExistingV1(blank, INDEXED, false, true);
+        uint256 strict = _prepareExistingV1(blank, STRICT, false, true);
+        uint256 ordered = _prepareExistingV1(blank, SIGNED_ORDER, false, true);
+        RoundTrip memory t = _captureRoundTrip(blank, _defaultOpts(true));
+        PortableDigestLib.OriginalStep[] memory replay = _originalAt(t.steps, 0);
 
-        // Start from matching checkpoint (Step 2: A->B, Step 3: V1->V2); Step 1 is skipped.
-        PortableDigestLib.OriginalStep[] memory tail = _sliceOriginalFrom1(h.originalSteps);
-        PortableRecoveryModule(proxy)
-            .importOriginalHistory(tail, true, address(execOracle), true, _destLocalTransports());
+        uint256[2] memory replayable = [sigsOnly, relaxed];
+        for (uint256 i; i < 2; ++i) {
+            assertTrue(vm.revertToState(replayable[i]));
+            _publish(t.records);
+            _importOriginal(t.steps);
+            assertEq(_signers(proxy), _listOf(addrA));
+            _importOriginal(replay);
+            assertEq(_signers(proxy), _listOf(addrB));
+        }
 
-        assertEq(account.updateNonce(), 3);
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
+        assertTrue(vm.revertToState(idxSnap));
+        _publish(t.records);
+        _importOriginal(t.steps);
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
+        _importOriginal(replay);
+
+        assertTrue(vm.revertToState(strict));
+        _publish(t.records);
+        _importOriginal(t.steps);
+        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
+        _importOriginal(replay);
+
+        // The prospective tag binds the checkpoint into the signed bytes.
+        HistoryOptions memory o = _defaultOpts(true);
+        o.orderedTag = true;
+        RoundTrip memory u = _captureRoundTrip(blank, o);
+        assertTrue(vm.revertToState(ordered));
+        _publish(u.records);
+        _importOriginal(u.steps);
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        vm.expectRevert(PortableRecoveryModule.MissingCrossChainScope.selector);
+        _importOriginal(_originalAt(u.steps, 0));
     }
 
-    function testApproach1AllowlistScopeRejectsOutOfScopeChain() public {
+    /// @notice PROSPECTIVE extension, separate from reuse of existing signatures: the opt-in tag commits to the
+    /// prior portable state. The signatures then order the import, and the evidence needs no index attestation.
+    function testOrderedTagExtension() public {
         uint256 blank = vm.snapshotState();
-        uint256[] memory allowlist = new uint256[](2);
-        allowlist[0] = SOURCE_CHAIN_ID;
-        allowlist[1] = DEST_CHAIN_ID;
+        uint256 existing = _prepareExistingV1(blank, SIGNED_ORDER, false, true);
+        uint256 idxSnap = _prepareExistingV1(blank, INDEXED, false, true);
+        HistoryOptions memory o = _divergentOpts(true);
+        o.orderedTag = true;
+        CapturedHistory memory h = _captureSourceHistory(blank, o);
+        CapturedHistory memory plain = _captureSourceHistory(blank, _divergentOpts(true));
+        // Same number of signing actions. Different signed bytes.
+        assertEq(h.originalSignatures, plain.originalSignatures);
+        assertNotEq(h.originalSteps[1].claimedHash, plain.originalSteps[1].claimedHash);
 
-        HistoryOptions memory opts;
-        opts.optIn = true;
-        opts.allowedChainIds = allowlist;
-        opts.chainScope = PortableDigestLib.chainAllowlistScope(allowlist);
+        _enterExisting(existing, plain);
+        vm.expectRevert(PortableRecoveryModule.MissingCrossChainScope.selector);
+        _importOriginal(_originalFrom(plain.originalSteps, 1));
 
-        CapturedHistory memory h = _captureSourceHistory(blank, opts);
+        _enterExisting(idxSnap, h);
+        vm.expectRevert(PortableRecoveryModule.MissingCrossChainScope.selector);
+        _importOriginal(_originalFrom(h.originalSteps, 1));
 
-        // Succeeds on allowed DEST_CHAIN_ID (8453).
-        MockExecutionProofVerifier execOracle = _prepareFreshDest(h, DEST_CHAIN_ID);
+        _enterExisting(existing, h);
+        _importOriginal(_originalFrom(h.originalSteps, 1));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        assertEq(account.updateNonce(), 3);
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterFresh(h, SIGNED_ORDER, false);
         BootloaderRecoveryProto(proxy)
-            .recoverVia(
-                address(recoveryModule),
-                abi.encodeCall(
-                    PortableRecoveryModule.importOriginalHistory,
-                    (h.originalSteps, true, address(execOracle), true, _destLocalTransports())
-                )
-            );
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (h.originalSteps)));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        _assertRecovered(proxy, h, 1, true);
+    }
 
-        // Rejected on THIRD_CHAIN_ID (10), which is outside the signed chain allowlist.
-        assertTrue(vm.revertToState(blank));
-        execOracle = _prepareFreshDest(h, THIRD_CHAIN_ID);
+    function testAllowlistScope() public {
+        uint256 blank = vm.snapshotState();
+        HistoryOptions memory o = _divergentOpts(true);
+        o.allowedChainIds = new uint256[](2);
+        (o.allowedChainIds[0], o.allowedChainIds[1]) = (SOURCE_CHAIN_ID, DEST_CHAIN_ID);
+        CapturedHistory memory h = _captureSourceHistory(blank, o);
+
+        _enterFresh(h, INDEXED, false);
+        BootloaderRecoveryProto(proxy)
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (h.originalSteps)));
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterFresh(h, INDEXED, false);
+        BootloaderRecoveryProto(proxy)
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importPortableUpdates, (h.portableSteps)));
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterFreshOn(h, INDEXED, false, THIRD_CHAIN_ID);
         vm.expectRevert(PortableRecoveryModule.MissingCrossChainScope.selector);
         BootloaderRecoveryProto(proxy)
-            .recoverVia(
-                address(recoveryModule),
-                abi.encodeCall(
-                    PortableRecoveryModule.importOriginalHistory,
-                    (h.originalSteps, true, address(execOracle), true, _destLocalTransports())
-                )
-            );
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (h.originalSteps)));
+        vm.expectRevert(PortableRecoveryModule.MissingCrossChainScope.selector);
+        BootloaderRecoveryProto(proxy)
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importPortableUpdates, (h.portableSteps)));
     }
 }
 
-/// @notice Approach 2: Transport-independent portable update digest (fresh, partial V1, atomic rotation+migration).
-contract PortableDigestApproach2Test is PortableHistoryBase {
-    function testApproach2FreshChainRecovery() public {
+/// @notice Item 2: detached approvals and execution evidence stay independent.
+contract DetachedEvidenceTest is PortableScenarios {
+    function testSourceOnlyRecordsCannotProveDetachedDigest() public {
         uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
-        MockExecutionProofVerifier execOracle = _prepareFreshDest(h, DEST_CHAIN_ID);
+        uint256 existing = _prepareExistingV1(blank, INDEXED, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(true));
+        _enterExisting(existing, h);
 
-        // 3 extra portable signatures at signing time across the 3-step history (+1 portable key proof for B at Step 2).
-        assertEq(h.portableSteps.length, 3);
+        for (uint256 i; i < 3; ++i) {
+            bytes32 detached = PortableDigestLib.portableUpdateDigest(h.portableSteps[i].update);
+            assertEq(execMock.lookup(SOURCE_CHAIN_ID, proxy, detached).postAuthority, 0);
+            assertNotEq(execMock.lookup(SOURCE_CHAIN_ID, proxy, h.records[i].originalDigest).postAuthority, 0);
+        }
 
-        BootloaderRecoveryProto(proxy)
-            .recoverVia(
-                address(recoveryModule),
-                abi.encodeCall(
-                    PortableRecoveryModule.importPortableUpdates,
-                    (h.portableSteps, true, address(execOracle), false, _destLocalTransports())
-                )
-            );
+        PortableDigestLib.PortableStep[] memory bad = _portableFrom(h.portableSteps, 1);
+        bad[0].originalDigest = PortableDigestLib.portableUpdateDigest(bad[0].update);
+        vm.expectRevert(PortableRecoveryModule.MissingExecutionProof.selector);
+        _importDetached(bad);
 
+        // A record of a different committed operation does not map to this rotation.
+        bad = _portableFrom(h.portableSteps, 1);
+        bad[0].originalDigest = h.records[2].originalDigest;
+        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
+        _importDetached(bad);
+
+        _importDetached(_portableFrom(h.portableSteps, 1));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
         assertEq(account.updateNonce(), 3);
+        _assertRecovered(proxy, h, 1, true);
+    }
+
+    function testDetachedIndexedRecovery() public {
+        uint256 blank = vm.snapshotState();
+        uint256 existing = _prepareExistingV1(blank, INDEXED, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(false));
+
+        _enterFresh(h, INDEXED, false);
+        BootloaderRecoveryProto(proxy)
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importPortableUpdates, (h.portableSteps)));
+        assertEq(account.updateNonce(), 3);
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
         assertEq(account.executorFor(EP), module4337);
         assertEq(account.transportFor(TransportFrames.verifyFrame.selector), address(0));
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterExisting(existing, h);
+        _importDetached(_portableFrom(h.portableSteps, 1));
+        _assertRecovered(proxy, h, 1, true);
     }
 
-    function testApproach2PartialV1Recovery() public {
+    /// @notice What a source run left behind: the committed records and approvals that never committed.
+    struct NotCommitted {
+        SourceRecord[] records;
+        PortableDigestLib.PortableStep detached;
+        PortableDigestLib.OriginalStep[] original;
+    }
+
+    /// @notice A signs a change that never reaches the source: as a detached approval and as a Frames transaction.
+    function testSignedButUnsubmittedChange() public {
         uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
-        (MockExecutionProofVerifier execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-
-        PortableDigestLib.PortableStep[] memory tail = _slicePortableFrom1(h.portableSteps);
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(tail, true, address(execOracle), false, _destLocalTransports());
-
-        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
-        assertEq(account.updateNonce(), 3);
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
+        uint256 idxSnap = _prepareExistingV1(blank, INDEXED, false, true);
+        uint256 sigsOnly = _prepareExistingV1(blank, SIGS_ONLY, false, true);
+        NotCommitted memory n = _captureUnsubmitted(blank);
+        _assertNotCommittedRejected(n, idxSnap, sigsOnly);
+        assertEq(_signers(proxy), _listOf(addrC));
     }
 
-    function testApproach2AtomicRotationPlusMigration() public {
-        uint256 blank = vm.snapshotState();
-        HistoryOptions memory opts = _defaultOpts(true);
-        opts.atomicStep2And3 = true;
-        CapturedHistory memory h = _captureSourceHistory(blank, opts);
-
-        // Fresh chain recovery with atomic [SET_SIGNERS([B]), SET_IMPLEMENTATION(V2)] at Step 2.
-        MockExecutionProofVerifier execOracle = _prepareFreshDest(h, DEST_CHAIN_ID);
-        BootloaderRecoveryProto(proxy)
-            .recoverVia(
-                address(recoveryModule),
-                abi.encodeCall(
-                    PortableRecoveryModule.importPortableUpdates,
-                    (h.portableSteps, true, address(execOracle), false, _destLocalTransports())
-                )
-            );
-        // Step 1 (+1 nonce, +1 seq) + Atomic Step 2 (+2 nonce, +1 seq) => updateNonce = 3, portableSeq = 2.
-        assertEq(account.updateNonce(), 3);
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 0);
-
-        // Partial existing V1 recovery starting at checkpoint portableSeq = 1 with atomic rotation+migration.
-        assertTrue(vm.revertToState(blank));
-        (execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-        PortableDigestLib.PortableStep[] memory tail = _slicePortableFrom1(h.portableSteps);
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(tail, true, address(execOracle), false, _destLocalTransports());
-        assertEq(account.updateNonce(), 3);
-        assertEq(PortableRecoveryModule(proxy).portableSeq(), 2);
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 0);
-    }
-}
-
-/// @notice Approach 3: Home-chain state proof (zero-authority follower, nonempty initial signer fit, V2 evidence).
-contract HomeChainProofApproach3Test is PortableHistoryBase {
-    function testApproach3FreshZeroAuthorityFollowerAndSeparateImplEvidence() public {
-        uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
-
-        _initChain(DEST_CHAIN_ID);
-        (address followerProxy,) = _deployZeroAuthorityFollower(h);
-
-        // 1. Follower starts with ZERO active authority (empty signers; neither A nor B can act).
-        assertEq(ZeroAuthorityFollower(payable(followerProxy)).signers().length, 0);
-        vm.expectRevert(ZeroAuthorityFollower.NoLocalAuthority.selector);
-        AccountModular(payable(followerProxy)).execute(BASIC, "");
-
-        // 2. Syncing with proof of B (SIGNER_STORAGE) ALONE updates signers to [B], NOT implementation to V2!
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(h.homeProofStep3SignersOnly, _destLocalTransports());
-        Signer[] memory synced = ZeroAuthorityFollower(payable(followerProxy)).signers();
-        assertEq(synced.length, 1);
-        assertEq(synced[0].key, abi.encodePacked(addrB));
-        address implAfterSignersOnly =
-            address(uint160(uint256(vm.load(followerProxy, ERC1967Utils.IMPLEMENTATION_SLOT))));
-        assertNotEq(implAfterSignersOnly, nextImplementation);
-
-        // 3. Adding separate ERC-1967 implementation proof at higher finalized block resolves V2 & runs local setup.
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(h.homeProofStep3Full, _destLocalTransports());
-        _assertRecoveredToV2WithB(followerProxy, h.sourcePayments, 1);
-    }
-
-    function testApproach3NonemptyInitialSignerConstraintAndExistingV1Adoption() public {
-        uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
-
-        _initChain(DEST_CHAIN_ID);
-        // 1. Unchanged BootloaderFactory rejects an empty initial signer list.
-        vm.expectRevert(SignerLib.NoSigners.selector);
-        issuer.getAddress(new Signer[](0));
-        vm.expectRevert(SignerLib.NoSigners.selector);
-        issuer.create(new Signer[](0));
-
-        // 2. A sentinel NoAuthorityVerifier passes SignerLib.check, gives A zero authority, but bricks Bootloader.
-        NoAuthorityVerifier deadVerifier = new NoAuthorityVerifier();
-        Signer[] memory sentinel = _list(Signer(deadVerifier, hex"00"));
-        address deadProxy = issuer.create(sentinel);
-        bytes[] memory mig = _migration(nextImplementation, _activate(_ecdsa(addrB)));
-        bytes32 digest = _bootHash(deadProxy, address(this), sentinel, 0, mig);
-        vm.expectRevert(Bootloader.InvalidSignature.selector);
-        Bootloader(deadProxy).executeWithSignature(address(this), mig, _sig(KEY_A, digest));
-
-        // 3. Existing V1 account WITHOUT pre-installed sync module cannot spontaneously adopt home-chain sync after A retires.
-        assertTrue(vm.revertToState(blank));
-        _prepareExistingV1Dest(h, DEST_CHAIN_ID, false);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                AccountModular.SelectorUnavailable.selector, PortableRecoveryModule.syncFromHome.selector
-            )
-        );
-        PortableRecoveryModule(proxy).syncFromHome(h.homeProofStep3Full, _destLocalTransports());
-
-        // 4. Existing V1 account WITH pre-installed sync module (configured before A retired) CAN sync directly to V2 + [B].
-        assertTrue(vm.revertToState(blank));
-        (, MockStateProofVerifier stateOracle) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-        vm.prank(proxy);
-        PortableRecoveryModule(proxy).configureHomeChain(SOURCE_CHAIN_ID, h.sourceProxy, address(stateOracle));
-
-        PortableRecoveryModule(proxy).syncFromHome(h.homeProofStep3Full, _destLocalTransports());
-        assertEq(PortableRecoveryModule(proxy).lastSyncedBlock(), h.homeProofStep3Full.blockNumber);
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
-    }
-
-    function testApproach3RejectsUntrustedUnfinalizedStaleAndDecreasingHomeState() public {
-        uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
-
-        _initChain(DEST_CHAIN_ID);
-        (address followerProxy, MockStateProofVerifier stateOracle) = _deployZeroAuthorityFollower(h);
-
-        // 1. Untrusted home chain ID reverts.
-        PortableDigestLib.HomeStateProof memory bad = _copyHomeProof(h.homeProofStep3Full);
-        bad.homeChainId = THIRD_CHAIN_ID;
-        vm.expectRevert(PortableRecoveryModule.UntrustedHome.selector);
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(bad, _destLocalTransports());
-
-        // 2. Untrusted home account address reverts.
-        bad = _copyHomeProof(h.homeProofStep3Full);
-        bad.homeAccount = addrC;
-        vm.expectRevert(PortableRecoveryModule.UntrustedHome.selector);
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(bad, _destLocalTransports());
-
-        // 3. Unfinalized home snapshot reverts.
-        stateOracle.recordHomeSnapshot(
-            SOURCE_CHAIN_ID,
-            h.sourceProxy,
-            HOME_BLOCK_STEP3 + 5,
-            HOME_TIMESTAMP,
-            false,
-            _list(_ecdsa(addrB)),
-            3,
-            nextImplementation,
-            nextImplementation.codehash
-        );
-        bad = _copyHomeProof(h.homeProofStep3Full);
-        bad.blockNumber = HOME_BLOCK_STEP3 + 5;
-        vm.expectRevert(PortableRecoveryModule.UnfinalizedProof.selector);
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(bad, _destLocalTransports());
-
-        // 4. Stale timestamp (> MAX_HOME_PROOF_AGE) reverts.
-        vm.warp(HOME_TIMESTAMP + 2 hours);
-        vm.expectRevert(PortableRecoveryModule.StaleProofTimestamp.selector);
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(h.homeProofStep3Full, _destLocalTransports());
-
-        // 5. Valid sync succeeds at fresh timestamp (keeping sync module routed on V2); equal/older blocks revert!
-        AccountModular.Transport[] memory withSync = _twoTransports(_aa(), _recoveryTransport());
-        vm.warp(HOME_TIMESTAMP + 30 minutes);
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(h.homeProofStep3Full, withSync);
-
-        // Equal block number reverts.
-        vm.expectRevert(PortableRecoveryModule.StaleBlockNumber.selector);
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(h.homeProofStep3Full, withSync);
-
-        // Older block number (attempting rollback to older state) reverts.
-        vm.expectRevert(PortableRecoveryModule.StaleBlockNumber.selector);
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(h.homeProofStep2Only, withSync);
-    }
-}
-
-/// @notice Sequencing decision: local transport divergence, matching-seq vs bound local state, return to prior signers.
-contract PortableSequencingDecisionTest is PortableHistoryBase {
-    function testSourceOnlyTransportChangeBreaksUpdateNonceAndOriginalDigest() public {
-        uint256 blank = vm.snapshotState();
-        HistoryOptions memory opts = _defaultOpts(true);
-        opts.sourceOnlyTransportChange = true;
-
-        // Source executes: Step 1 (nonce 1, seq 1) -> Step 1.5 local transport (nonce 2, seq 1)
-        //                  -> Step 2 Frames A->B (nonce 3, seq 2) -> Step 3 UserOp V1->V2 (nonce 4, seq 3).
-        CapturedHistory memory h = _captureSourceHistory(blank, opts);
-        assertEq(h.sourceFinalUpdateNonce, 4);
-        assertEq(h.sourceFinalPortableSeq, 3);
-        // Trace: source authorityHash changed during local transport install, while portableState did NOT change!
-        assertNotEq(h.sourceAfterStep1Auth, h.sourceAfterTransportAuth);
-        assertEq(h.sourceAfterStep1PortableState, h.sourceAfterTransportPortableState);
-
-        // Destination (existing V1 with A, no extra transport change): updateNonce = 1, portableSeq = 1.
-        (MockExecutionProofVerifier execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-        bytes32 destAuthBefore = account.authorityHash();
-        bytes32 destPortableBefore = PortableDigestLib.portableState(implementation, 1, _list(_ecdsa(addrA)));
-
-        // Trace comparison on both chains before Step 2:
-        assertEq(account.updateNonce(), 1); // Source was 2!
-        assertEq(PortableRecoveryModule(proxy).portableSeq(), 1); // Source was 1 (MATCHES!).
-        assertNotEq(destAuthBefore, h.sourceAfterTransportAuth); // Local authorityHash DIVERGED!
-        assertEq(destPortableBefore, h.sourceAfterTransportPortableState); // Portable state MATCHES!
-
-        // 1. Existing updateNonce check (Approach 1) FAILS with SequenceMismatch (source nonce 2 != dest nonce 1).
-        PortableDigestLib.OriginalStep[] memory origTail = _sliceOriginalFrom1(h.originalSteps);
-        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
-        PortableRecoveryModule(proxy)
-            .importOriginalHistory(origTail, true, address(execOracle), true, _destLocalTransports());
-
-        // 2. Even if local nonce check is relaxed (pretending matching portableSeq=1 suffices),
-        //    the original Frames digest STILL bound local authorityHash(V1, nonce=2, [A]) != dest authorityHash(V1, nonce=1, [A]):
-        //    if you force context.priorUpdateNonce = dest's 1, Stage 2 recomputes a DIFFERENT digest and REVERTS!
-        PortableDigestLib.OriginalStep[] memory forcedDestNonce = _sliceOriginalFrom1(h.originalSteps);
-        forcedDestNonce[0].context.priorUpdateNonce = 1;
-        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
-        PortableRecoveryModule(proxy)
-            .importOriginalHistory(forcedDestNonce, true, address(execOracle), false, _destLocalTransports());
-
-        // 3. Approach 2 (separate portableSeq + priorPortableState) SUCCEEDS cleanly despite local nonce divergence!
-        PortableDigestLib.PortableStep[] memory portTail = _slicePortableFrom1(h.portableSteps);
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(portTail, true, address(execOracle), false, _destLocalTransports());
-
-        // Post-recovery trace: local nonces legitimately differ (source 4 vs dest 3), while portableSeq (3) and portableState MATCH!
-        assertEq(account.updateNonce(), 3);
-        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
-        assertEq(
-            PortableDigestLib.portableState(_target(), PortableRecoveryModule(proxy).portableSeq(), account.signers()),
-            h.sourceAfterStep3PortableState
-        );
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
-    }
-
-    function testReturnToPriorSignerListBreaksPriorStateOnlyButPassesWithPortableSeq() public {
-        uint256 blank = vm.snapshotState();
-        _initChain(SOURCE_CHAIN_ID);
-        _direct(_aa(), _recoveryTransport());
-
-        Signer[] memory listA = _list(_ecdsa(addrA));
-        Signer[] memory listB = _list(_ecdsa(addrB));
-        uint256[] memory emptyAllowlist = new uint256[](0);
-
-        // Build two updates in prior-state-ONLY mode (no sequence): A -> B, then B -> A.
-        uint256[] memory inB = new uint256[](1);
-        inB[0] = KEY_B;
-        PortableDigestLib.PortableChange[] memory cABNoSeq = new PortableDigestLib.PortableChange[](1);
-        cABNoSeq[0] =
-            _portableSignersChange(implementation, 0, listA, listB, inB, PortableDigestLib.ANY_CHAIN_SCOPE, true);
-        (PortableDigestLib.PortableStep memory stepABNoSeq,) = _buildPortableStep(
-            implementation,
-            0,
-            listA,
-            PortableDigestLib.ANY_CHAIN_SCOPE,
-            emptyAllowlist,
-            cABNoSeq,
-            KEY_A,
-            bytes32(0),
-            true
-        );
-
-        uint256[] memory inA = new uint256[](1);
-        inA[0] = KEY_A;
-        PortableDigestLib.PortableChange[] memory cBANoSeq = new PortableDigestLib.PortableChange[](1);
-        cBANoSeq[0] =
-            _portableSignersChange(implementation, 0, listB, listA, inA, PortableDigestLib.ANY_CHAIN_SCOPE, true);
-        (PortableDigestLib.PortableStep memory stepBANoSeq,) = _buildPortableStep(
-            implementation,
-            0,
-            listB,
-            PortableDigestLib.ANY_CHAIN_SCOPE,
-            emptyAllowlist,
-            cBANoSeq,
-            KEY_B,
-            bytes32(0),
-            true
-        );
-
-        // Also build the same A -> B -> A round-trip WITH separate portableSeq (1 -> 2 -> 3).
-        PortableDigestLib.PortableChange[] memory cABSeq = new PortableDigestLib.PortableChange[](1);
-        cABSeq[0] =
-            _portableSignersChange(implementation, 1, listA, listB, inB, PortableDigestLib.ANY_CHAIN_SCOPE, false);
-        (PortableDigestLib.PortableStep memory stepABSeq,) = _buildPortableStep(
-            implementation,
-            1,
-            listA,
-            PortableDigestLib.ANY_CHAIN_SCOPE,
-            emptyAllowlist,
-            cABSeq,
-            KEY_A,
-            bytes32(0),
-            false
-        );
-
-        PortableDigestLib.PortableChange[] memory cBASeq = new PortableDigestLib.PortableChange[](1);
-        cBASeq[0] =
-            _portableSignersChange(implementation, 2, listB, listA, inA, PortableDigestLib.ANY_CHAIN_SCOPE, false);
-        (PortableDigestLib.PortableStep memory stepBASeq,) = _buildPortableStep(
-            implementation,
-            2,
-            listB,
-            PortableDigestLib.ANY_CHAIN_SCOPE,
-            emptyAllowlist,
-            cBASeq,
-            KEY_B,
-            bytes32(0),
-            false
-        );
-
-        // --- Test 1: Prior-state-ONLY mode is VULNERABLE to replay after returning to [A]! ---
-        assertTrue(vm.revertToState(blank));
-        _initChain(DEST_CHAIN_ID);
-        _direct(_aa(), _recoveryTransport());
-
-        PortableDigestLib.PortableStep[] memory one = new PortableDigestLib.PortableStep[](1);
-        one[0] = stepABNoSeq;
-        PortableRecoveryModule(proxy).importPortableUpdates(one, false, address(0), true, _destLocalTransports());
-        assertEq(abi.encode(account.signers()), abi.encode(listB));
-
-        one[0] = stepBANoSeq;
-        PortableRecoveryModule(proxy).importPortableUpdates(one, false, address(0), true, _destLocalTransports());
-        assertEq(abi.encode(account.signers()), abi.encode(listA));
-
-        // Attacker replays the OLD A -> B update after returning to [A]: SUCCEEDS without a sequence number!
-        one[0] = stepABNoSeq;
-        PortableRecoveryModule(proxy).importPortableUpdates(one, false, address(0), true, _destLocalTransports());
-        assertEq(abi.encode(account.signers()), abi.encode(listB));
-
-        // --- Test 2: Separate portableSeq + priorPortableState BLOCKS replay after returning to [A]! ---
-        assertTrue(vm.revertToState(blank));
-        _initChain(DEST_CHAIN_ID);
-        _direct(_aa(), _recoveryTransport());
-        vm.prank(proxy);
-        PortableRecoveryModule(proxy).setInitialPortableSeq(1);
-
-        one[0] = stepABSeq;
-        PortableRecoveryModule(proxy).importPortableUpdates(one, false, address(0), false, _destLocalTransports());
-        assertEq(PortableRecoveryModule(proxy).portableSeq(), 2);
-        assertEq(abi.encode(account.signers()), abi.encode(listB));
-
-        one[0] = stepBASeq;
-        PortableRecoveryModule(proxy).importPortableUpdates(one, false, address(0), false, _destLocalTransports());
-        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
-        assertEq(abi.encode(account.signers()), abi.encode(listA));
-
-        // Replaying old A -> B update (portableSeq = 1) REVERTS because portableSeq is now 3!
-        one[0] = stepABSeq;
-        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
-        PortableRecoveryModule(proxy).importPortableUpdates(one, false, address(0), false, _destLocalTransports());
-        assertEq(abi.encode(account.signers()), abi.encode(listA));
-    }
-}
-
-/// @notice Negative/adversarial cases, edge cases, and exact deterministic cost measurements.
-contract PortableAdversarialAndEdgeCasesTest is PortableHistoryBase {
-    function testDuplicateAndSkippedUpdatesRevert() public {
-        uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
-        (MockExecutionProofVerifier execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-
-        // 1. Skipped update: jumping directly to Step 3 (V1->V2 signed by B) while still at [A] reverts (Approach 1 & 2).
-        PortableDigestLib.OriginalStep[] memory skipOrig = new PortableDigestLib.OriginalStep[](1);
-        skipOrig[0] = h.originalSteps[2];
-        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
-        PortableRecoveryModule(proxy)
-            .importOriginalHistory(skipOrig, true, address(execOracle), true, _destLocalTransports());
-
-        PortableDigestLib.PortableStep[] memory skipPort = new PortableDigestLib.PortableStep[](1);
-        skipPort[0] = h.portableSteps[2];
-        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(skipPort, true, address(execOracle), false, _destLocalTransports());
-
-        // 2. Apply Step 2 once, then re-submitting Step 2 (duplicate) reverts (Approach 2).
-        PortableDigestLib.PortableStep[] memory step2Port = new PortableDigestLib.PortableStep[](1);
-        step2Port[0] = h.portableSteps[1];
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(step2Port, true, address(execOracle), false, _destLocalTransports());
-        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(step2Port, true, address(execOracle), false, _destLocalTransports());
-    }
-
-    function testConflictingUpdateFromLeakedKeyA() public {
-        uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
-
-        // Leaked key A signs a conflicting portable update A -> C at portableSeq = 1 (never finalized on source!).
-        _initChain(DEST_CHAIN_ID);
-        Signer[] memory listA = _list(_ecdsa(addrA));
-        Signer[] memory listC = _list(_ecdsa(addrC));
-        uint256[] memory inC = new uint256[](1);
-        inC[0] = KEY_C;
-        PortableDigestLib.PortableChange[] memory cAC = new PortableDigestLib.PortableChange[](1);
-        cAC[0] = _portableSignersChange(implementation, 1, listA, listC, inC, PortableDigestLib.ANY_CHAIN_SCOPE, false);
-        (PortableDigestLib.PortableStep memory conflictAC,) = _buildPortableStep(
-            implementation, 1, listA, PortableDigestLib.ANY_CHAIN_SCOPE, new uint256[](0), cAC, KEY_A, bytes32(0), false
-        );
-
-        PortableDigestLib.PortableStep[] memory attack = new PortableDigestLib.PortableStep[](1);
-        attack[0] = conflictAC;
-
-        // 1. UNSUPPORTED SECURITY PROPERTY under signature-only import:
-        //    Attacker front-runs with A -> C and locks out the user's legitimate A -> B update!
-        assertTrue(vm.revertToState(blank));
-        _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-        PortableRecoveryModule(proxy).importPortableUpdates(attack, false, address(0), false, _destLocalTransports());
-        assertEq(abi.encode(account.signers()), abi.encode(listC));
-        // User's legitimate A -> B update now reverts!
-        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(
-                _slicePortableFrom1(h.portableSteps), false, address(0), false, _destLocalTransports()
-            );
-
-        // 2. Execution-proven import REJECTS unfinalized conflicting A -> C, allowing user's finalized A -> B to win!
-        assertTrue(vm.revertToState(blank));
-        (MockExecutionProofVerifier execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-        vm.expectRevert(PortableRecoveryModule.MissingExecutionProof.selector);
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(attack, true, address(execOracle), false, _destLocalTransports());
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(
-                _slicePortableFrom1(h.portableSteps), true, address(execOracle), false, _destLocalTransports()
-            );
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
-
-        // 3. Approach 3 zero-authority follower: leaked key A has ZERO authority and cannot forge home proof of C.
-        assertTrue(vm.revertToState(blank));
-        _initChain(DEST_CHAIN_ID);
-        (address followerProxy,) = _deployZeroAuthorityFollower(h);
-        PortableDigestLib.HomeStateProof memory fakeC = _copyHomeProof(h.homeProofStep3Full);
-        fakeC.signers = listC;
-        vm.expectRevert(PortableRecoveryModule.InvalidStateProof.selector);
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(fakeC, _destLocalTransports());
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(h.homeProofStep3Full, _destLocalTransports());
-        _assertRecoveredToV2WithB(followerProxy, h.sourcePayments, 1);
-    }
-
-    function testSignedButUnsubmittedUpdate() public {
-        uint256 blank = vm.snapshotState();
-        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
-
-        // Construct a valid portable Step 2 (A -> B) that was signed offline but NEVER submitted on source.
-        _initChain(DEST_CHAIN_ID);
-        Signer[] memory listA = _list(_ecdsa(addrA));
-        Signer[] memory listB = _list(_ecdsa(addrB));
-        uint256[] memory inB = new uint256[](1);
-        inB[0] = KEY_B;
-        PortableDigestLib.PortableChange[] memory cAB = new PortableDigestLib.PortableChange[](1);
-        // Distinct chainScope (explicit allowlist) produces a digest never recorded as finalized on source.
-        uint256[] memory onlyDest = new uint256[](1);
-        onlyDest[0] = DEST_CHAIN_ID;
-        bytes32 scope = PortableDigestLib.chainAllowlistScope(onlyDest);
-        cAB[0] = _portableSignersChange(implementation, 1, listA, listB, inB, scope, false);
-        (PortableDigestLib.PortableStep memory unsubmitted,) =
-            _buildPortableStep(implementation, 1, listA, scope, onlyDest, cAB, KEY_A, bytes32(0), false);
-
-        PortableDigestLib.PortableStep[] memory steps = new PortableDigestLib.PortableStep[](1);
-        steps[0] = unsubmitted;
-
-        // Signature-only mode accepts unsubmitted signed intent (recorded tradeoff).
-        assertTrue(vm.revertToState(blank));
-        _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-        PortableRecoveryModule(proxy).importPortableUpdates(steps, false, address(0), false, _destLocalTransports());
-        assertEq(abi.encode(account.signers()), abi.encode(listB));
-
-        // Execution-proven mode rejects unsubmitted intent (MissingExecutionProof).
-        assertTrue(vm.revertToState(blank));
-        (MockExecutionProofVerifier execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-        vm.expectRevert(PortableRecoveryModule.MissingExecutionProof.selector);
-        PortableRecoveryModule(proxy)
-            .importPortableUpdates(steps, true, address(execOracle), false, _destLocalTransports());
-        assertEq(abi.encode(account.signers()), abi.encode(listA));
-    }
-
+    /// @notice A migration whose initializer reverts is never included. No record exists.
     function testRevertedMigrationOnSource() public {
         uint256 blank = vm.snapshotState();
+        uint256 idxSnap = _prepareExistingV1(blank, INDEXED, false, true);
+        uint256 sigsOnly = _prepareExistingV1(blank, SIGS_ONLY, false, true);
+        NotCommitted memory n = _captureRevertedMigration(blank);
+        _assertNotCommittedRejected(n, idxSnap, sigsOnly);
+        assertEq(_target(), nextImplementation);
+    }
+
+    /// @dev Indexed rejects both forms. Signature-only import applies an intent the source never executed.
+    function _assertNotCommittedRejected(NotCommitted memory n, uint256 idxSnap, uint256 sigsOnly) internal {
+        assertTrue(vm.revertToState(idxSnap));
+        _publish(n.records);
+        vm.expectRevert(PortableRecoveryModule.MissingExecutionProof.selector);
+        _importDetached(_wrap(n.detached));
+        vm.expectRevert(PortableRecoveryModule.MissingExecutionProof.selector);
+        _importOriginal(n.original);
+        assertEq(_signers(proxy), _listOf(addrA));
+        assertEq(_target(), implementation);
+
+        assertTrue(vm.revertToState(sigsOnly));
+        _importOriginal(n.original);
+        bytes memory viaOriginal = abi.encode(_signers(proxy), _target());
+        assertTrue(vm.revertToState(sigsOnly));
+        _importDetached(_wrap(n.detached));
+        assertEq(abi.encode(_signers(proxy), _target()), viaOriginal);
+    }
+
+    function _sourceV1WithFrames() internal returns (SourceRecord[] memory records) {
         _initChain(SOURCE_CHAIN_ID);
+        vm.roll(HOME_BLOCK_STEP1);
+        bytes memory setup = _setup(_twoTransports(_aa(), _frames()));
         _direct(_aa(), _frames());
+        records = new SourceRecord[](1);
+        records[0] = _installRecord(setup);
+    }
 
-        // Attempt a migration V1 -> V2 with reverting initData (`activate` twice -> AlreadyInitialized).
-        bytes memory badInit = _activate(_ecdsa(addrA));
-        bytes memory badChange = _single(1, _code(nextImplementation, badInit));
-        PackedUserOperation memory revertedOp = _op(proxy, "", _payCallData());
-        revertedOp.nonce = PortableDigestLib.encodeOptInNonce(PortableDigestLib.ANY_CHAIN_SCOPE, 0);
-        bytes32 opHash = ep.getUserOpHash(revertedOp);
-        bytes32 valDigest = Transport4337(proxy).validationUpdateHash(opHash, badChange);
-        bytes memory sig = _sig(KEY_A, valDigest);
-        revertedOp.signature = abi.encodePacked(bytes4("BL01"), uint32(badChange.length), badChange, sig);
+    function _captureUnsubmitted(uint256 blank) internal returns (NotCommitted memory n) {
+        n.records = _sourceV1WithFrames();
+        n.detached = _rotation(
+            implementation, 1, addrA, addrC, KEY_A, KEY_C, PortableDigestLib.ANY_CHAIN_SCOPE, new uint256[](0)
+        );
+        (, FrameStep memory frame) = _buildFrameUpdate(
+            _single(1, _provenAt(addrC, KEY_C, account.authorityHash())), KEY_A, _defaultOpts(true), 1
+        );
+        // The hint names the digest the source would have verified. Nothing recorded it.
+        n.detached.originalDigest = frame.sigHash;
+        n.original = new PortableDigestLib.OriginalStep[](1);
+        n.original[0] = frame.original;
+        assertTrue(vm.revertToState(blank));
+    }
 
+    function _captureRevertedMigration(uint256 blank) internal returns (NotCommitted memory n) {
+        n.records = _sourceV1WithFrames();
+        // The detached approval is signed before the UserOp is submitted.
+        n.detached = _detached(
+            _read(),
+            1,
+            PortableDigestLib.ANY_CHAIN_SCOPE,
+            new uint256[](0),
+            _one(_portableImplChange(nextImplementation)),
+            KEY_A
+        );
+        bytes memory badChange = _single(1, _code(nextImplementation, _activate(_ecdsa(addrA))));
+        PackedUserOperation memory op = _op(proxy, "", _payCallData());
+        op.nonce = PortableDigestLib.encodeOptInNonce(PortableDigestLib.ANY_CHAIN_SCOPE, 0);
+        bytes32 digest = Transport4337(proxy).validationUpdateHash(ep.getUserOpHash(op), badChange);
+        bytes memory sig = _sig(KEY_A, digest);
+        op.signature = abi.encodePacked(bytes4("BL01"), uint32(badChange.length), badChange, sig);
+        n.detached.originalDigest = digest;
+        n.original = new PortableDigestLib.OriginalStep[](1);
+        n.original[0] = PortableDigestLib.OriginalStep({
+            kind: PortableDigestLib.OriginalStepKind.USEROP_VALIDATION_UPDATE,
+            claimedHash: digest,
+            originalPayload: abi.encode(PortableDigestLib.UserOpPayload(EP, op)),
+            context: _context(_read(), _defaultOpts(true)),
+            proofs: sig,
+            postAuthorityHash: bytes32(0)
+        });
         vm.expectRevert(
             abi.encodeWithSelector(
                 IEntryPoint.FailedOpWithRevert.selector,
@@ -702,220 +626,597 @@ contract PortableAdversarialAndEdgeCasesTest is PortableHistoryBase {
                 abi.encodeWithSelector(AccountAuth.AlreadyInitialized.selector)
             )
         );
-        _handle(revertedOp);
-        // Source stayed on V1 at updateNonce 1, 0 payments.
+        _handle(op);
         assertEq(_target(), implementation);
         assertEq(account.updateNonce(), 1);
         assertEq(paymentBox.payments(), 0);
-
-        // Capture the reverted UserOp as an Approach 1 step (no finalized execution record exists!).
-        PortableDigestLib.OriginalStep[] memory revSteps = new PortableDigestLib.OriginalStep[](1);
-        revSteps[0] = PortableDigestLib.OriginalStep({
-            kind: PortableDigestLib.OriginalStepKind.USEROP_VALIDATION_UPDATE,
-            claimedHash: valDigest,
-            originalPayload: abi.encode(PortableDigestLib.UserOpPayload(EP, revertedOp)),
-            context: PortableDigestLib.OriginalSigningContext({
-                    sourceChainId: SOURCE_CHAIN_ID,
-                    verifyingContract: proxy,
-                    priorImplementation: implementation,
-                    priorUpdateNonce: 1,
-                    priorSigners: _list(_ecdsa(addrA)),
-                    allowedChainIds: new uint256[](0)
-                }),
-            proofs: sig,
-            postAuthorityHash: bytes32(0)
-        });
-
-        // Switch to destination existing V1 account.
         assertTrue(vm.revertToState(blank));
-        _initChain(DEST_CHAIN_ID);
-        _direct(_aa(), _recoveryTransport());
-        MockExecutionProofVerifier emptyOracle = new MockExecutionProofVerifier();
-
-        // Execution-proven import REJECTS the reverted migration!
-        vm.expectRevert(PortableRecoveryModule.MissingExecutionProof.selector);
-        PortableRecoveryModule(proxy)
-            .importOriginalHistory(revSteps, true, address(emptyOracle), true, _destLocalTransports());
-        assertEq(_target(), implementation);
-
-        // Signature-only import CANNOT tell that source reverted (because opaque initData was discarded and target V2 is valid):
-        // explicitly recorded limitation of signature-only import!
-        PortableRecoveryModule(proxy).importOriginalHistory(revSteps, false, address(0), true, _destLocalTransports());
-        assertEq(_target(), nextImplementation);
     }
 
-    function testCommittedValidationUpdateFollowedByApplicationRevert() public {
+    /// @notice The update committed in validation and the application reverted. The record exists because the
+    /// fixture observed the implementation change, the consumed EntryPoint nonce and the receipt order.
+    function testCommittedValidationUpdateThenApplicationRevert() public {
         uint256 blank = vm.snapshotState();
-        HistoryOptions memory opts = _defaultOpts(true);
-        opts.step3RevertApp = true;
-        CapturedHistory memory h = _captureSourceHistory(blank, opts);
-
-        // Source proved: Step 3 update committed in validation BEFORE app reverted; 0 payments on source.
+        uint256 existing = _prepareExistingV1(blank, INDEXED, false, true);
+        uint256 home = _prepareExistingV1(blank, HOME, false, true);
+        HistoryOptions memory o = _divergentOpts(true);
+        o.step3RevertApp = true;
+        CapturedHistory memory h = _captureSourceHistory(blank, o);
         assertTrue(h.step3UpdateCommittedBeforeApp);
         assertFalse(h.step3AppSucceeded);
         assertEq(h.sourcePayments, 0);
 
-        // 1. Approach 1 execution-proven recovery SUCCEEDS (update committed despite app revert).
-        MockExecutionProofVerifier execOracle = _prepareFreshDest(h, DEST_CHAIN_ID);
+        _enterFresh(h, INDEXED, false);
         BootloaderRecoveryProto(proxy)
-            .recoverVia(
-                address(recoveryModule),
-                abi.encodeCall(
-                    PortableRecoveryModule.importOriginalHistory,
-                    (h.originalSteps, true, address(execOracle), true, _destLocalTransports())
-                )
-            );
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 0);
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (h.originalSteps)));
+        _assertRecovered(proxy, h, 0, true);
 
-        // 2. Approach 2 execution-proven recovery SUCCEEDS.
-        assertTrue(vm.revertToState(blank));
-        execOracle = _prepareFreshDest(h, DEST_CHAIN_ID);
+        _enterFresh(h, INDEXED, false);
         BootloaderRecoveryProto(proxy)
-            .recoverVia(
-                address(recoveryModule),
-                abi.encodeCall(
-                    PortableRecoveryModule.importPortableUpdates,
-                    (h.portableSteps, true, address(execOracle), false, _destLocalTransports())
-                )
-            );
-        _assertRecoveredToV2WithB(proxy, h.sourcePayments, 0);
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importPortableUpdates, (h.portableSteps)));
+        _assertRecovered(proxy, h, 0, true);
 
-        // 3. Approach 3 home-chain proof recovery SUCCEEDS.
-        assertTrue(vm.revertToState(blank));
+        _enterExisting(existing, h);
+        _importOriginal(_originalFrom(h.originalSteps, 1));
+        _assertRecovered(proxy, h, 0, true);
+
+        _enterExisting(existing, h);
+        _importDetached(_portableFrom(h.portableSteps, 1));
+        _assertRecovered(proxy, h, 0, true);
+
+        _enterExisting(home, h);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        _sync(_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true));
+        _assertRecovered(proxy, h, 0, true);
+    }
+}
+
+/// @notice Item 3: which address is recovered, and how home-chain sync fits existing accounts.
+contract AddressAndHomeSyncTest is PortableScenarios {
+    function testZeroAuthorityFollowerAtOriginalAddressUnsupported() public {
+        uint256 blank = vm.snapshotState();
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
         _initChain(DEST_CHAIN_ID);
-        (address followerProxy,) = _deployZeroAuthorityFollower(h);
-        ZeroAuthorityFollower(payable(followerProxy)).syncFromHome(h.homeProofStep3Full, _destLocalTransports());
-        _assertRecoveredToV2WithB(followerProxy, h.sourcePayments, 0);
+        assertEq(issuer.getAddress(_list(_ecdsa(addrA))), h.sourceProxy);
+        vm.expectRevert(SignerLib.NoSigners.selector);
+        issuer.getAddress(new Signer[](0));
+        vm.expectRevert(SignerLib.NoSigners.selector);
+        issuer.create(new Signer[](0));
+
+        Signer[] memory sentinel = _list(Signer(new NoAuthorityVerifier(), hex"00"));
+        assertNotEq(issuer.getAddress(sentinel), h.sourceProxy);
+        assertNotEq(issuer.getAddress(_list(_ecdsa(addrB))), h.sourceProxy);
+        // The sentinel leaves nobody with authority, permanently, at a different address.
+        address dead = issuer.create(sentinel);
+        bytes[] memory mig = _migration(nextImplementation, _activate(_ecdsa(addrB)));
+        vm.expectRevert(Bootloader.InvalidSignature.selector);
+        Bootloader(dead)
+            .executeWithSignature(address(this), mig, _sig(KEY_B, _bootHash(dead, address(this), sentinel, 0, mig)));
     }
 
-    function testMeasureCalldataStorageWritesAndGas() public {
+    /// @notice Separate-address authority-sync control, with two successive syncs from one configuration.
+    function testFollowerIsSeparateAddressControl() public {
         uint256 blank = vm.snapshotState();
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
+        _initChain(DEST_CHAIN_ID);
+        (address follower,) = _deployFollower();
+        assertNotEq(follower, h.sourceProxy);
+        assertEq(ZeroAuthorityFollower(payable(follower)).signers().length, 0);
+        vm.expectRevert(ZeroAuthorityFollower.NoLocalAuthority.selector);
+        AccountModular(payable(follower)).execute(BASIC, "");
+
+        _publishHome(h.afterStep2, HOME_BLOCK_STEP2, true);
+        ZeroAuthorityFollower(payable(follower)).syncFromHome(_homeProof(h.afterStep2, HOME_BLOCK_STEP2, true));
+        assertEq(_signers(follower), _listOf(addrB));
+        assertEq(_implOf(follower), implementation);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        PortableRecoveryModule(follower).syncFromHome(_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true));
+        assertEq(PortableRecoveryModule(follower).lastSyncedBlock(), HOME_BLOCK_STEP3);
+        assertEq(
+            AccountModular(payable(follower)).transportFor(PortableRecoveryModule.syncFromHome.selector),
+            address(recovery)
+        );
+        _assertRecovered(follower, h, 1, false);
+
+        // The original address was never deployed. Its pre-funded balance is untouched and out of reach.
+        assertEq(proxy.code.length, 0);
+        assertEq(proxy.balance, ORIGINAL_FUNDS);
+    }
+
+    function testExistingV1PreconfiguredHomeSyncTwice() public {
+        uint256 blank = vm.snapshotState();
+        uint256 home = _prepareExistingV1(blank, HOME, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(false));
+        _enterExisting(home, h);
+
+        _publishHome(h.afterStep2, HOME_BLOCK_STEP2, true);
+        _sync(_homeProof(h.afterStep2, HOME_BLOCK_STEP2, true));
+        assertEq(_signers(proxy), _listOf(addrB));
+        assertEq(_target(), implementation);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        _sync(_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true));
+        assertEq(PortableRecoveryModule(proxy).lastSyncedBlock(), HOME_BLOCK_STEP3);
+        _assertRecovered(proxy, h, 1, true);
+    }
+
+    function testExistingV1WithoutModuleCannotAdopt() public {
+        uint256 blank = vm.snapshotState();
+        uint256 bare = _prepareExistingV1(blank, HOME, false, false);
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
+        _enterExisting(bare, h);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AccountModular.SelectorUnavailable.selector, PortableRecoveryModule.syncFromHome.selector
+            )
+        );
+        _sync(_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true));
+    }
+
+    /// @notice Signer-only evidence is reported separately: it moves the signer list and nothing else.
+    function testSignerOnlyEvidenceLeavesImplementation() public {
+        uint256 blank = vm.snapshotState();
+        uint256 home = _prepareExistingV1(blank, HOME, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
+        _enterExisting(home, h);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        _sync(_homeProof(h.afterStep3, HOME_BLOCK_STEP3, false));
+        assertEq(_signers(proxy), _listOf(addrB));
+        assertEq(_target(), implementation);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3 + 1, true);
+        _sync(_homeProof(h.afterStep3, HOME_BLOCK_STEP3 + 1, true));
+        _assertRecovered(proxy, h, 1, true);
+
+        // On the follower, signers alone leave it without any usable implementation.
+        _initChain(DEST_CHAIN_ID);
+        (address follower,) = _deployFollower();
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        ZeroAuthorityFollower(payable(follower)).syncFromHome(_homeProof(h.afterStep3, HOME_BLOCK_STEP3, false));
+        assertEq(ZeroAuthorityFollower(payable(follower)).signers().length, 1);
+        vm.expectRevert(ZeroAuthorityFollower.NoLocalAuthority.selector);
+        AccountModular(payable(follower)).execute(BASIC, "");
+    }
+
+    /// @notice SIMULATED: home sync at the original address through the Bootloader recovery entry point.
+    function testSameAddressHomeSyncOnFreshBootloader() public {
+        uint256 blank = vm.snapshotState();
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
+        _enterFresh(h, HOME, false);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        BootloaderRecoveryProto(proxy)
+            .recoverVia(
+                abi.encodeCall(PortableRecoveryModule.syncFromHome, (_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true)))
+            );
+        _assertRecovered(proxy, h, 1, true);
+    }
+
+    function testStaleOrUntrustedHomeStateRejected() public {
+        uint256 blank = vm.snapshotState();
+        uint256 home = _prepareExistingV1(blank, HOME, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(false));
+        _enterExisting(home, h);
+        HomeStateProof memory good = _homeProof(h.afterStep3, HOME_BLOCK_STEP3, true);
+
+        HomeStateProof memory bad = _homeProof(h.afterStep3, HOME_BLOCK_STEP3, true);
+        bad.homeChainId = THIRD_CHAIN_ID;
+        vm.expectRevert(PortableRecoveryModule.UntrustedHome.selector);
+        _sync(bad);
+        bad = _homeProof(h.afterStep3, HOME_BLOCK_STEP3, true);
+        bad.homeAccount = addrC;
+        vm.expectRevert(PortableRecoveryModule.UntrustedHome.selector);
+        _sync(bad);
+
+        _publishHome(h.afterStep2, HOME_BLOCK_STEP2, true);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3 + 5, false);
+        vm.expectRevert(PortableRecoveryModule.UnfinalizedProof.selector);
+        _sync(_homeProof(h.afterStep3, HOME_BLOCK_STEP3 + 5, true));
+
+        bad = _homeProof(h.afterStep3, HOME_BLOCK_STEP3, true);
+        bad.signers = _list(_ecdsa(addrC));
+        vm.expectRevert(PortableRecoveryModule.InvalidStateProof.selector);
+        _sync(bad);
+
+        // Finalized but superseded home state.
+        vm.expectRevert(PortableRecoveryModule.StaleBlockNumber.selector);
+        _sync(_homeProof(h.afterStep2, HOME_BLOCK_STEP2, true));
+
+        vm.warp(HOME_TIMESTAMP + 2 hours);
+        vm.expectRevert(PortableRecoveryModule.StaleProofTimestamp.selector);
+        _sync(good);
+        vm.warp(HOME_TIMESTAMP + 30 minutes);
+
+        _sync(good);
+        vm.expectRevert(PortableRecoveryModule.StaleBlockNumber.selector);
+        _sync(good);
+        vm.expectRevert(PortableRecoveryModule.StaleBlockNumber.selector);
+        _sync(_homeProof(h.afterStep2, HOME_BLOCK_STEP2, true));
+        _assertRecovered(proxy, h, 1, true);
+    }
+}
+
+/// @notice Item 4: the portable sequencing unit and return to a previous signer list.
+contract PortableSequencingTest is PortableScenarios {
+    /// @notice Atomic rotation plus migration is one batch of two changes. Per batch: portableSeq 2 while
+    /// updateNonce is 3. Per change: portableSeq 3, equal to updateNonce only when no local change intervened.
+    function testAtomicCheckpointPerBatchVersusPerChange() public {
+        uint256 blank = vm.snapshotState();
+        uint256 batch = _prepareExistingV1(blank, SIGS_ONLY, false, true);
+        uint256 change = _prepareExistingV1(blank, SIGS_ONLY, true, true);
+        uint256 indexedChange = _prepareExistingV1(blank, INDEXED, true, true);
+        HistoryOptions memory o = _defaultOpts(true);
+        o.atomicStep2And3 = true;
+        CapturedHistory memory h = _captureSourceHistory(blank, o);
+        o.sourceOnlyTransportChange = true;
+        CapturedHistory memory d = _captureSourceHistory(blank, o);
+        assertEq(h.sourceFinalUpdateNonce, 3);
+        assertEq(d.sourceFinalUpdateNonce, 4);
+
+        bytes32 scope = PortableDigestLib.ANY_CHAIN_SCOPE;
+        uint256[] memory none = new uint256[](0);
+
+        _enterExisting(batch, h);
+        _importDetached(_portableFrom(h.portableSteps, 1));
+        assertEq(account.updateNonce(), 3);
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 2);
+        _assertRecovered(proxy, h, 0, true);
+        uint256 checkpoint = vm.snapshotState();
+        // The next update from this checkpoint, B -> C, is signed per batch at 2.
+        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
+        _importDetached(_wrap(_rotation(nextImplementation, 3, addrB, addrC, KEY_B, KEY_C, scope, none)));
+        _importDetached(_wrap(_rotation(nextImplementation, 2, addrB, addrC, KEY_B, KEY_C, scope, none)));
+        assertEq(_signers(proxy), _listOf(addrC));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        assertEq(account.updateNonce(), 4);
+        assertTrue(vm.revertToStateAndDelete(checkpoint));
+
+        _enterExisting(change, h);
+        _importDetached(_portableFrom(h.portableSteps, 1));
+        assertEq(account.updateNonce(), 3);
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
+        _importDetached(_wrap(_rotation(nextImplementation, 2, addrB, addrC, KEY_B, KEY_C, scope, none)));
+        _importDetached(_wrap(_rotation(nextImplementation, 3, addrB, addrC, KEY_B, KEY_C, scope, none)));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 4);
+        assertEq(account.updateNonce(), 4);
+
+        // With evidence, per change: the observed change count matches the destination and the source nonce
+        // only without the local change (3 = 3). With it, the source nonce is 4.
+        _enterExisting(indexedChange, d);
+        _importOriginal(_originalFrom(d.originalSteps, 1));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        assertEq(account.updateNonce(), 3);
+        assertEq(execMock.lookup(SOURCE_CHAIN_ID, proxy, d.records[1].originalDigest).changes, 3);
+        assertNotEq(d.sourceFinalUpdateNonce, PortableRecoveryModule(proxy).portableSeq());
+        _assertRecovered(proxy, d, 0, true);
+
+        _enterFresh(h, INDEXED, false);
+        BootloaderRecoveryProto(proxy)
+            .recoverVia(abi.encodeCall(PortableRecoveryModule.importPortableUpdates, (h.portableSteps)));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 2);
+        assertEq(account.updateNonce(), 3);
+        _assertRecovered(proxy, h, 0, true);
+    }
+
+    function testReturnToPriorSignerListDetached() public {
+        uint256 blank = vm.snapshotState();
+        uint256 priorOnly = _prepareExistingV1(blank, PRIOR_ONLY, false, true);
+        uint256 withSeq = _prepareExistingV1(blank, SIGS_ONLY, false, true);
+        Signer[] memory listA = _list(_ecdsa(addrA));
+        Signer[] memory listB = _list(_ecdsa(addrB));
+        bytes32 scope = PortableDigestLib.ANY_CHAIN_SCOPE;
+        uint256[] memory none = new uint256[](0);
+
+        // Prior-configuration-only approvals (no sequence): A -> B, then B -> A.
+        assertTrue(vm.revertToState(priorOnly));
+        PortableDigestLib.PortableStep memory abNoSeq = _priorOnly(listA, listB, KEY_A, KEY_B, scope, none);
+        PortableDigestLib.PortableStep memory baNoSeq = _priorOnly(listB, listA, KEY_B, KEY_A, scope, none);
+        _importDetached(_wrap(abNoSeq));
+        _importDetached(_wrap(baNoSeq));
+        assertEq(_signers(proxy), _listOf(addrA));
+        _importDetached(_wrap(abNoSeq));
+        assertEq(_signers(proxy), _listOf(addrB));
+
+        assertTrue(vm.revertToState(withSeq));
+        PortableDigestLib.PortableStep memory ab = _rotation(implementation, 1, addrA, addrB, KEY_A, KEY_B, scope, none);
+        _importDetached(_wrap(ab));
+        _importDetached(_wrap(_rotation(implementation, 2, addrB, addrA, KEY_B, KEY_A, scope, none)));
+        assertEq(_signers(proxy), _listOf(addrA));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
+        _importDetached(_wrap(ab));
+        assertEq(_signers(proxy), _listOf(addrA));
+    }
+
+    function _priorOnly(
+        Signer[] memory from,
+        Signer[] memory to,
+        uint256 signerKey,
+        uint256 incomingKey,
+        bytes32 scope,
+        uint256[] memory none
+    ) internal view returns (PortableDigestLib.PortableStep memory step) {
+        PortableDigestLib.PortableUpdate memory u = PortableDigestLib.PortableUpdate({
+            account: proxy,
+            priorState: Transition.config(implementation, from),
+            portableSeq: 0,
+            chainScope: scope,
+            sourceChainId: SOURCE_CHAIN_ID,
+            changes: _one(_portableSignersChange(implementation, 0, from, to, _keysFor(incomingKey), scope, true))
+        });
+        step.update = u;
+        step.signatures = _sig(signerKey, PortableDigestLib.portableUpdateDigest(u));
+        step.allowedChainIds = none;
+    }
+}
+
+/// @notice Duplicate, skipped and conflicting histories, and a leaked retired key.
+contract PortableAdversarialTest is PortableScenarios {
+    function testDuplicateAndSkippedUpdates() public {
+        uint256 blank = vm.snapshotState();
+        uint256 existing = _prepareExistingV1(blank, INDEXED, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(true));
+        _enterExisting(existing, h);
+
+        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
+        _importOriginal(_originalAt(h.originalSteps, 2));
+        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
+        _importDetached(_portableAt(h.portableSteps, 2));
+
+        _importDetached(_portableAt(h.portableSteps, 1));
+        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
+        _importDetached(_portableAt(h.portableSteps, 1));
+        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
+        _importOriginal(_originalAt(h.originalSteps, 1));
+        // Original and detached imports share one sequence and one evidence index.
+        _importOriginal(_originalAt(h.originalSteps, 2));
+        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
+        _importOriginal(_originalAt(h.originalSteps, 2));
+        assertEq(PortableRecoveryModule(proxy).portableSeq(), 3);
+        _assertRecovered(proxy, h, 1, true);
+    }
+
+    /// @notice A leaked A signs a conflicting A -> C import. Execution evidence stops the forged import.
+    function testLeakedKeyForgedImport() public {
+        uint256 blank = vm.snapshotState();
+        uint256 sigsOnly = _prepareExistingV1(blank, SIGS_ONLY, false, true);
+        uint256 idxSnap = _prepareExistingV1(blank, INDEXED, false, true);
         CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
 
-        // 1. Approach 1 (Opt-in) — Fresh chain
-        {
-            MockExecutionProofVerifier execOracle = _prepareFreshDest(h, DEST_CHAIN_ID);
-            bytes memory inner = abi.encodeCall(
-                PortableRecoveryModule.importOriginalHistory,
-                (h.originalSteps, true, address(execOracle), true, _destLocalTransports())
+        _enterExisting(sigsOnly, h);
+        PortableDigestLib.PortableStep memory forged =
+            _rotation(h.sourceV1, 1, addrA, addrC, KEY_A, KEY_C, PortableDigestLib.ANY_CHAIN_SCOPE, new uint256[](0));
+        _importDetached(_wrap(forged));
+        assertEq(_signers(proxy), _listOf(addrC));
+        vm.expectRevert(PortableRecoveryModule.SequenceMismatch.selector);
+        _importDetached(_portableFrom(h.portableSteps, 1));
+
+        _enterExisting(idxSnap, h);
+        vm.expectRevert(PortableRecoveryModule.MissingExecutionProof.selector);
+        _importDetached(_wrap(forged));
+        forged.originalDigest = h.records[1].originalDigest;
+        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
+        _importDetached(_wrap(forged));
+        _importDetached(_portableFrom(h.portableSteps, 1));
+        _assertRecovered(proxy, h, 1, true);
+
+        _initChain(DEST_CHAIN_ID);
+        (address follower,) = _deployFollower();
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        HomeStateProof memory fake = _homeProof(h.afterStep3, HOME_BLOCK_STEP3, true);
+        fake.signers = _list(_ecdsa(addrC));
+        vm.expectRevert(PortableRecoveryModule.InvalidStateProof.selector);
+        ZeroAuthorityFollower(payable(follower)).syncFromHome(fake);
+        ZeroAuthorityFollower(payable(follower)).syncFromHome(_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true));
+        _assertRecovered(follower, h, 1, false);
+    }
+
+    /// @notice UNSUPPORTED: on a fresh destination at the original address, [A] is live on the unchanged
+    /// Bootloader. A leaked A acts first and no importer runs. Evidence does not help.
+    function testLeakedKeyStillLiveOnFreshDestination() public {
+        uint256 blank = vm.snapshotState();
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
+        PortableRecoveryModule.Policy[2] memory policies = [INDEXED, HOME];
+        for (uint256 i; i < 2; ++i) {
+            _enterFresh(h, policies[i], false);
+            _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+            _leakedATakesFreshProxy();
+            bytes memory inner = policies[i] == HOME
+                ? abi.encodeCall(
+                    PortableRecoveryModule.syncFromHome, (_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true))
+                )
+                : abi.encodeCall(PortableRecoveryModule.importPortableUpdates, (h.portableSteps));
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    AccountModular.SelectorUnavailable.selector, BootloaderRecoveryProto.recoverVia.selector
+                )
             );
-            bytes memory outer = abi.encodeCall(BootloaderRecoveryProto.recoverVia, (address(recoveryModule), inner));
-            vm.record();
-            uint256 g0 = gasleft();
-            (bool ok,) = proxy.call(outer);
-            uint256 used = g0 - gasleft();
-            assertTrue(ok);
-            (, bytes32[] memory writes) = vm.accesses(proxy);
-            console2.log("METRIC Approach1_Fresh calldata_bytes", inner.length);
-            console2.log("METRIC Approach1_Fresh proxy_sstore_ops", writes.length);
-            console2.log("METRIC Approach1_Fresh proxy_unique_slots", _countUniqueSlots(writes));
-            console2.log("METRIC Approach1_Fresh prototype_gas", used);
-            _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
+            BootloaderRecoveryProto(proxy).recoverVia(inner);
+            _assertCControlsFunds();
         }
+    }
 
-        // 2. Approach 1 (Opt-in) — Partial existing V1
-        {
-            assertTrue(vm.revertToState(blank));
-            (MockExecutionProofVerifier execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-            bytes memory cd = abi.encodeCall(
-                PortableRecoveryModule.importOriginalHistory,
-                (_sliceOriginalFrom1(h.originalSteps), true, address(execOracle), true, _destLocalTransports())
-            );
-            vm.record();
-            uint256 g0 = gasleft();
-            (bool ok,) = proxy.call(cd);
-            uint256 used = g0 - gasleft();
-            assertTrue(ok);
-            (, bytes32[] memory writes) = vm.accesses(proxy);
-            console2.log("METRIC Approach1_PartialV1 calldata_bytes", cd.length);
-            console2.log("METRIC Approach1_PartialV1 proxy_sstore_ops", writes.length);
-            console2.log("METRIC Approach1_PartialV1 proxy_unique_slots", _countUniqueSlots(writes));
-            console2.log("METRIC Approach1_PartialV1 prototype_gas", used);
-            _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
-        }
+    /// @notice UNSUPPORTED: on an existing destination, A is still the active signer until recovery lands.
+    function testLeakedKeyStillLiveOnExistingDestination() public {
+        uint256 blank = vm.snapshotState();
+        uint256 idxSnap = _prepareExistingV1(blank, INDEXED, false, true);
+        uint256 home = _prepareExistingV1(blank, HOME, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
 
-        // 3. Approach 2 (Portable Digest) — Fresh chain
-        {
-            assertTrue(vm.revertToState(blank));
-            MockExecutionProofVerifier execOracle = _prepareFreshDest(h, DEST_CHAIN_ID);
-            bytes memory inner = abi.encodeCall(
-                PortableRecoveryModule.importPortableUpdates,
-                (h.portableSteps, true, address(execOracle), false, _destLocalTransports())
-            );
-            bytes memory outer = abi.encodeCall(BootloaderRecoveryProto.recoverVia, (address(recoveryModule), inner));
-            vm.record();
-            uint256 g0 = gasleft();
-            (bool ok,) = proxy.call(outer);
-            uint256 used = g0 - gasleft();
-            assertTrue(ok);
-            (, bytes32[] memory writes) = vm.accesses(proxy);
-            console2.log("METRIC Approach2_Fresh calldata_bytes", inner.length);
-            console2.log("METRIC Approach2_Fresh proxy_sstore_ops", writes.length);
-            console2.log("METRIC Approach2_Fresh proxy_unique_slots", _countUniqueSlots(writes));
-            console2.log("METRIC Approach2_Fresh prototype_gas", used);
-            _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
-        }
+        _enterExisting(idxSnap, h);
+        _signed(_single(account.updateNonce(), _proven(addrC, KEY_C)), KEY_A);
+        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
+        _importDetached(_portableFrom(h.portableSteps, 1));
+        _assertCControlsFunds();
 
-        // 4. Approach 2 (Portable Digest) — Partial existing V1
-        {
-            assertTrue(vm.revertToState(blank));
-            (MockExecutionProofVerifier execOracle,) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-            bytes memory cd = abi.encodeCall(
-                PortableRecoveryModule.importPortableUpdates,
-                (_slicePortableFrom1(h.portableSteps), true, address(execOracle), false, _destLocalTransports())
-            );
-            vm.record();
-            uint256 g0 = gasleft();
-            (bool ok,) = proxy.call(cd);
-            uint256 used = g0 - gasleft();
-            assertTrue(ok);
-            (, bytes32[] memory writes) = vm.accesses(proxy);
-            console2.log("METRIC Approach2_PartialV1 calldata_bytes", cd.length);
-            console2.log("METRIC Approach2_PartialV1 proxy_sstore_ops", writes.length);
-            console2.log("METRIC Approach2_PartialV1 proxy_unique_slots", _countUniqueSlots(writes));
-            console2.log("METRIC Approach2_PartialV1 prototype_gas", used);
-            _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
-        }
+        // Home state is authoritative: a later sync undoes A's rotation...
+        _enterExisting(home, h);
+        _signed(_single(account.updateNonce(), _proven(addrC, KEY_C)), KEY_A);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        _sync(_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true));
+        _assertRecovered(proxy, h, 1, true);
+        // ...unless A removes the module first.
+        _enterExisting(home, h);
+        _signed(_single(account.updateNonce(), _remove(address(recovery))), KEY_A);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AccountModular.SelectorUnavailable.selector, PortableRecoveryModule.syncFromHome.selector
+            )
+        );
+        _sync(_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true));
+    }
 
-        // 5. Approach 3 (Home-Chain State Proof, mocked verifier) — Fresh zero-authority follower
-        {
-            assertTrue(vm.revertToState(blank));
-            _initChain(DEST_CHAIN_ID);
-            (address followerProxy,) = _deployZeroAuthorityFollower(h);
-            bytes memory cd =
-                abi.encodeCall(ZeroAuthorityFollower.syncFromHome, (h.homeProofStep3Full, _destLocalTransports()));
-            vm.record();
-            uint256 g0 = gasleft();
-            (bool ok,) = followerProxy.call(cd);
-            uint256 used = g0 - gasleft();
-            assertTrue(ok);
-            (, bytes32[] memory writes) = vm.accesses(followerProxy);
-            console2.log("METRIC Approach3_FreshFollower calldata_bytes", cd.length);
-            console2.log("METRIC Approach3_FreshFollower proxy_sstore_ops", writes.length);
-            console2.log("METRIC Approach3_FreshFollower proxy_unique_slots", _countUniqueSlots(writes));
-            console2.log("METRIC Approach3_FreshFollower prototype_gas_excl_proof", used);
-            _assertRecoveredToV2WithB(followerProxy, h.sourcePayments, 1);
-        }
+    /// @notice A destination that changed its own portable state (while A was live) conflicts with the source.
+    function testConflictingDestinationHistory() public {
+        uint256 blank = vm.snapshotState();
+        _prepareExistingV1(blank, INDEXED, false, true);
+        _signed(_single(account.updateNonce(), _code(nextImplementation, "")), KEY_A);
+        uint256 diverged = vm.snapshotState();
+        CapturedHistory memory h = _captureSourceHistory(blank, _defaultOpts(true));
+        _enterExisting(diverged, h);
+        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
+        _importOriginal(_originalFrom(h.originalSteps, 1));
+        vm.expectRevert(PortableRecoveryModule.StateMismatch.selector);
+        _importDetached(_portableFrom(h.portableSteps, 1));
+    }
 
-        // 6. Approach 3 (Home-Chain State Proof, mocked verifier) — Existing V1 with pre-installed sync module
-        {
-            assertTrue(vm.revertToState(blank));
-            (, MockStateProofVerifier stateOracle) = _prepareExistingV1Dest(h, DEST_CHAIN_ID, true);
-            vm.prank(proxy);
-            PortableRecoveryModule(proxy).configureHomeChain(SOURCE_CHAIN_ID, h.sourceProxy, address(stateOracle));
-            bytes memory cd =
-                abi.encodeCall(PortableRecoveryModule.syncFromHome, (h.homeProofStep3Full, _destLocalTransports()));
-            vm.record();
-            uint256 g0 = gasleft();
-            (bool ok,) = proxy.call(cd);
-            uint256 used = g0 - gasleft();
-            assertTrue(ok);
-            (, bytes32[] memory writes) = vm.accesses(proxy);
-            console2.log("METRIC Approach3_PartialV1 calldata_bytes", cd.length);
-            console2.log("METRIC Approach3_PartialV1 proxy_sstore_ops", writes.length);
-            console2.log("METRIC Approach3_PartialV1 proxy_unique_slots", _countUniqueSlots(writes));
-            console2.log("METRIC Approach3_PartialV1 prototype_gas_excl_proof", used);
-            _assertRecoveredToV2WithB(proxy, h.sourcePayments, 1);
-        }
+    /// @dev Leaked A through the unchanged Bootloader path: C in, then V1 without any recovery route.
+    function _leakedATakesFreshProxy() internal {
+        Signer[] memory listA = _list(_ecdsa(addrA));
+        Signer[] memory listC = _list(_ecdsa(addrC));
+        bytes[] memory proofs =
+            _proofs(_raw(KEY_C, _proofDigest(keccak256(abi.encode(address(core), uint256(0), listA)), _ecdsa(addrC))));
+        bytes[] memory calls = new bytes[](2);
+        calls[0] = abi.encodeCall(Bootloader.setSigners, (listC, proofs));
+        AccountModular.Transport[] memory local = new AccountModular.Transport[](1);
+        local[0] = _aa();
+        calls[1] = abi.encodeCall(
+            Bootloader.migrate,
+            (implementation, abi.encodeCall(AccountModular.activate, (keccak256(abi.encode(listC)), local)))
+        );
+        bytes memory sig = _sig(KEY_A, _bootHash(proxy, ATTACKER, listA, 0, calls));
+        vm.prank(ATTACKER);
+        Bootloader(proxy).executeWithSignature(ATTACKER, calls, sig);
+        assertEq(_signers(proxy), _listOf(addrC));
+    }
+
+    function _assertCControlsFunds() internal {
+        uint256 before = RECIPIENT.balance;
+        PackedUserOperation memory op = _op(proxy, "", _spendCallData());
+        op.signature = _sig(KEY_C, _executionHash(op, account.authorityHash()));
+        _receipt(op, true);
+        assertEq(RECIPIENT.balance, before + SPEND);
+    }
+}
+
+/// @notice Item 4: exact bytes passed to the proxy, gas, mock lookups and deployment, regenerated.
+contract PortableMeasurementTest is PortableScenarios {
+    function testMeasureRecoveryPaths() public {
+        uint256 blank = vm.snapshotState();
+        uint256 idxSnap = _prepareExistingV1(blank, INDEXED, false, true);
+        uint256 ordered = _prepareExistingV1(blank, SIGNED_ORDER, false, true);
+        uint256 home = _prepareExistingV1(blank, HOME, false, true);
+        CapturedHistory memory h = _captureSourceHistory(blank, _divergentOpts(true));
+        HistoryOptions memory o = _divergentOpts(true);
+        o.orderedTag = true;
+        CapturedHistory memory s = _captureSourceHistory(blank, o);
+        console2.log("SIGNING original_ops", h.originalSignatures);
+        console2.log("SIGNING local_ops", h.localSignatures);
+        console2.log("SIGNING detached_extra_full", h.detachedSignatures);
+        console2.log("SIGNING ordered_tag_original_ops", s.originalSignatures);
+
+        uint256 createGas = _enterFresh(h, INDEXED, false);
+        console2.log("DEPLOY fresh_proxy_create_gas", createGas);
+        _measure(
+            "A1_original_indexed_fresh",
+            proxy,
+            _recoverVia(abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (h.originalSteps)))
+        );
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterExisting(idxSnap, h);
+        _measure(
+            "A1_original_indexed_existing",
+            proxy,
+            abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (_originalFrom(h.originalSteps, 1)))
+        );
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterFresh(s, SIGNED_ORDER, false);
+        _measure(
+            "A1_ordered_tag_fresh",
+            proxy,
+            _recoverVia(abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (s.originalSteps)))
+        );
+        _assertRecovered(proxy, s, 1, true);
+
+        _enterExisting(ordered, s);
+        _measure(
+            "A1_ordered_tag_existing",
+            proxy,
+            abi.encodeCall(PortableRecoveryModule.importOriginalHistory, (_originalFrom(s.originalSteps, 1)))
+        );
+        _assertRecovered(proxy, s, 1, true);
+
+        _enterFresh(h, INDEXED, false);
+        _measure(
+            "A2_detached_indexed_fresh",
+            proxy,
+            _recoverVia(abi.encodeCall(PortableRecoveryModule.importPortableUpdates, (h.portableSteps)))
+        );
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterExisting(idxSnap, h);
+        _measure(
+            "A2_detached_indexed_existing",
+            proxy,
+            abi.encodeCall(PortableRecoveryModule.importPortableUpdates, (_portableFrom(h.portableSteps, 1)))
+        );
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterExisting(home, h);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        _measure(
+            "A3_home_existing_signers_only",
+            proxy,
+            abi.encodeCall(PortableRecoveryModule.syncFromHome, (_homeProof(h.afterStep3, HOME_BLOCK_STEP3, false)))
+        );
+        assertEq(_target(), implementation);
+
+        _enterExisting(home, h);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        _measure(
+            "A3_home_existing_full",
+            proxy,
+            abi.encodeCall(PortableRecoveryModule.syncFromHome, (_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true)))
+        );
+        _assertRecovered(proxy, h, 1, true);
+
+        _enterFresh(h, HOME, false);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        _measure(
+            "A3_home_fresh_original_address_full",
+            proxy,
+            _recoverVia(
+                abi.encodeCall(PortableRecoveryModule.syncFromHome, (_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true)))
+            )
+        );
+        _assertRecovered(proxy, h, 1, true);
+
+        _initChain(DEST_CHAIN_ID);
+        (address follower, uint256 deployGas) = _deployFollower();
+        console2.log("DEPLOY follower_logic_and_proxy_gas", deployGas);
+        _publishHome(h.afterStep3, HOME_BLOCK_STEP3, true);
+        _measure(
+            "A3_follower_separate_address_full",
+            follower,
+            abi.encodeCall(ZeroAuthorityFollower.syncFromHome, (_homeProof(h.afterStep3, HOME_BLOCK_STEP3, true)))
+        );
+        _assertRecovered(follower, h, 1, false);
+
+        uint256 before = gasleft();
+        _newModule(INDEXED, false, 0);
+        console2.log("DEPLOY recovery_module_gas_per_account_per_chain", before - gasleft());
     }
 }

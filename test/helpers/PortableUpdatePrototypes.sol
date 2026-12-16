@@ -33,7 +33,10 @@ import {Signer, SignerLib} from "../../src/auth/Signer.sol";
 import {AccountModular} from "../../src/examples/AccountModular.sol";
 import {AccountUpdates} from "../../src/examples/AccountUpdates.sol";
 import {IAccountSigner} from "../../src/examples/IAccountSigner.sol";
+import {TransportConfigs} from "../../src/examples/TransportConfigs.sol";
 import {TransportFrames} from "../../src/examples/transports/frames/TransportFrames.sol";
+import {Eip8141Hash} from "./Eip8141Hash.sol";
+import {HomeStateProof, MockExecutionProofVerifier, MockStateProofVerifier, Transition} from "./PortableEvidence.sol";
 
 /// @notice Deterministic payment receiver used to verify source payment execution vs zero destination replay.
 contract PaymentBox {
@@ -59,96 +62,13 @@ contract NoAuthorityVerifier is IERC7913SignatureVerifier {
     }
 }
 
-/// @notice MOCKED finalized source-chain execution proof verifier.
-/// @dev Proof verification costs (consensus/light-client/bridge/receipt inclusion) are mocked and excluded from gas.
-contract MockExecutionProofVerifier {
-    mapping(bytes32 => bool) private _finalized;
-
-    function recordFinalized(uint256 sourceChainId, address account, bytes32 stepDigest, bytes32 postAuthorityHash)
-        external
-    {
-        _finalized[keccak256(abi.encode(sourceChainId, account, stepDigest, postAuthorityHash))] = true;
-    }
-
-    function isFinalized(uint256 sourceChainId, address account, bytes32 stepDigest, bytes32 postAuthorityHash)
-        external
-        view
-        returns (bool)
-    {
-        return _finalized[keccak256(abi.encode(sourceChainId, account, stepDigest, postAuthorityHash))];
-    }
-}
-
-/// @notice MOCKED finalized home-chain storage proof verifier for ERC-7201 SIGNER_STORAGE and ERC-1967 implementation.
-/// @dev Real MPT/Verkle storage proof and L1/L2 finality verification costs are mocked and excluded from prototype gas.
-contract MockStateProofVerifier {
-    struct HomeSnapshot {
-        bool finalized;
-        uint256 timestamp;
-        bytes32 signersHash;
-        uint256 updateNonce;
-        address implementation;
-        bytes32 implementationCodeHash;
-    }
-
-    mapping(bytes32 => HomeSnapshot) private _snapshots;
-
-    function recordHomeSnapshot(
-        uint256 homeChainId,
-        address homeAccount,
-        uint256 blockNumber,
-        uint256 timestamp,
-        bool finalized,
-        Signer[] calldata signers,
-        uint256 updateNonce,
-        address implementation,
-        bytes32 implementationCodeHash
-    ) external {
-        bytes32 id = keccak256(abi.encode(homeChainId, homeAccount, blockNumber));
-        _snapshots[id] = HomeSnapshot({
-            finalized: finalized,
-            timestamp: timestamp,
-            signersHash: keccak256(abi.encode(signers)),
-            updateNonce: updateNonce,
-            implementation: implementation,
-            implementationCodeHash: implementationCodeHash
-        });
-    }
-
-    function verifySignerStorage(
-        uint256 homeChainId,
-        address homeAccount,
-        uint256 blockNumber,
-        Signer[] calldata signers,
-        uint256 updateNonce
-    ) external view returns (bool ok, bool finalized, uint256 timestamp) {
-        HomeSnapshot memory snap = _snapshots[keccak256(abi.encode(homeChainId, homeAccount, blockNumber))];
-        ok = snap.timestamp != 0 && snap.signersHash == keccak256(abi.encode(signers))
-            && snap.updateNonce == updateNonce;
-        return (ok, snap.finalized, snap.timestamp);
-    }
-
-    function verifyImplementationSlot(
-        uint256 homeChainId,
-        address homeAccount,
-        uint256 blockNumber,
-        address implementation,
-        bytes32 implementationCodeHash
-    ) external view returns (bool ok, bool finalized, uint256 timestamp) {
-        HomeSnapshot memory snap = _snapshots[keccak256(abi.encode(homeChainId, homeAccount, blockNumber))];
-        ok = snap.timestamp != 0 && snap.implementation == implementation
-            && snap.implementationCodeHash == implementationCodeHash;
-        return (ok, snap.finalized, snap.timestamp);
-    }
-}
-
 /// @notice Shared types and canonical source/portable digest recomputation for all three recovery approaches.
 library PortableDigestLib {
     using RLP for RLP.Encoder;
 
     bytes4 internal constant OPT_IN_MAGIC = bytes4("PORT");
     bytes32 internal constant ANY_CHAIN_SCOPE = keccak256("PORTABLE_ANY_CHAIN");
-    // Prototype-only ERC-7201 slot for portable sequence and home-chain sync metadata.
+    // Prototype-only ERC-7201 slot for the imported-sequence counter and home-chain sync metadata.
     // keccak256(abi.encode(uint256(keccak256("bootloader.prototype.PortableRecovery")) - 1)) & ~bytes32(uint256(0xff))
     bytes32 internal constant RECOVERY_SLOT = 0x4c17a9c18a391b99d43479cc44a428b69103f17a368a4d2c7c0d29c64a852600;
 
@@ -159,7 +79,7 @@ library PortableDigestLib {
         "PackedUserOperation(address sender,uint256 nonce,bytes initCode,bytes callData,bytes32 accountGasLimits,uint256 preVerificationGas,bytes32 gasFees,bytes paymasterAndData)"
     );
 
-    // Approach 2: Transport- and chain-independent portable update EIP-712 constants.
+    // Approach 2: transport- and chain-independent portable update EIP-712 constants.
     bytes32 internal constant PORTABLE_DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,address verifyingContract)");
     bytes32 internal constant PORTABLE_NAME_HASH = keccak256("BootloaderPortable");
@@ -170,6 +90,8 @@ library PortableDigestLib {
     bytes32 internal constant PORTABLE_ACCEPT_KEY_TYPEHASH = keccak256(
         "PortableAcceptKey(address account,bytes32 priorState,uint256 portableSeq,bytes32 chainScope,bytes32 nextSigners,uint256 index)"
     );
+    // Prospective extension only: an opt-in tag that also commits to the portable checkpoint.
+    bytes32 internal constant PORTABLE_ORDER_TYPEHASH = keccak256("PortableOrder(bytes32 scope,bytes32 priorState)");
 
     uint256 internal constant FRAME_DEFAULT = 0;
     uint256 internal constant FRAME_VERIFY = 1;
@@ -202,6 +124,7 @@ library PortableDigestLib {
         PackedUserOperation op;
     }
 
+    /// @dev The exact source signing context. The importer recomputes the source digest from it.
     struct OriginalSigningContext {
         uint256 sourceChainId;
         address verifyingContract;
@@ -217,6 +140,7 @@ library PortableDigestLib {
         bytes originalPayload;
         OriginalSigningContext context;
         bytes proofs;
+        // Only the reviewed raw-evidence controls read this caller-supplied value.
         bytes32 postAuthorityHash;
     }
 
@@ -243,19 +167,9 @@ library PortableDigestLib {
         PortableUpdate update;
         bytes signatures;
         uint256[] allowedChainIds;
-        bytes32 postAuthorityHash;
-    }
-
-    struct HomeStateProof {
-        uint256 homeChainId;
-        address homeAccount;
-        uint256 blockNumber;
-        uint256 timestamp;
-        Signer[] signers;
-        uint256 homeUpdateNonce;
-        bool includeImplementation;
-        address homeImplementation;
-        bytes32 homeImplementationCodeHash;
+        // Unsigned lookup hint: the digest of the source operation that carried out the same change.
+        // The importer checks the observed transition against the signed changes, so a wrong hint fails.
+        bytes32 originalDigest;
     }
 
     function typedFor(uint256 chainId, address verifyingContract, bytes32 structHash) internal pure returns (bytes32) {
@@ -268,11 +182,11 @@ library PortableDigestLib {
     }
 
     function portableState(address impl, uint256 portableSeq, Signer[] memory signers) internal pure returns (bytes32) {
-        return keccak256(abi.encode(impl, portableSeq, signers));
+        return Transition.state(impl, portableSeq, signers);
     }
 
     function portableStateNoSeq(address impl, Signer[] memory signers) internal pure returns (bytes32) {
-        return keccak256(abi.encode(impl, signers));
+        return Transition.config(impl, signers);
     }
 
     function bootloaderExecuteHash(
@@ -347,52 +261,65 @@ library PortableDigestLib {
             .push(uint256(0));
     }
 
-    /// @notice Canonical EIP-8141 sig_hash (elides PROOF signature bytes to [claim, length]).
+    /// @dev The fixture's frame layout: one secp256k1 PROOF, an optional DEFAULT deploy, VERIFY and SENDER.
+    function _frameTx(uint256 sourceChainId, address proxy, FramePayload memory req, bool elide)
+        private
+        pure
+        returns (bytes memory)
+    {
+        RLP.Encoder memory proofFrame = _frameHeader(FRAME_PROOF, 0, FrameConstants.SECP256K1_VERIFIER, 6_000, 0);
+        if (elide) {
+            proofFrame.push(RLP.encoder().push(abi.encodePacked(req.key, bytes32(0))).push(uint256(65)));
+        } else {
+            proofFrame.push(abi.encodePacked(req.key, bytes32(0), req.proof));
+        }
+        RLP.Encoder memory frames = RLP.encoder().push(proofFrame);
+        if (req.deploy.length != 0) {
+            frames.push(_frameHeader(FRAME_DEFAULT, 0, req.adapterFrames, 500_000, 1_500_000).push(req.deploy));
+        }
+        frames.push(_frameHeader(FRAME_VERIFY, FRAME_APPROVE_BOTH, proxy, 90_000, 0).push(req.verifyCalldata));
+        frames.push(_frameHeader(FrameConstants.SENDER, 0, proxy, 300_000, 500_000).push(req.action));
+        RLP.Encoder memory fees = RLP.encoder().push(uint256(2 ether)).push(uint256(1 gwei));
+        RLP.Encoder memory txData = RLP.encoder()
+            .push(sourceChainId)
+            .push(RLP.encoder())
+            .push(uint256(req.nonce))
+            .push(proxy)
+            .push(frames)
+            .push(fees)
+            .push(RLP.encoder());
+        return bytes.concat(hex"06", txData.encode());
+    }
+
+    /// @notice EIP-8141 compute_sig_hash for the fixture's layout (the PROOF frame elided to [claim, 65]).
     function frameSigHash(uint256 sourceChainId, address proxy, FramePayload memory req)
         internal
         pure
         returns (bytes32)
     {
-        RLP.Encoder memory elided = RLP.encoder().push(abi.encodePacked(req.key, bytes32(0))).push(uint256(65));
-        RLP.Encoder memory frames =
-            RLP.encoder().push(_frameHeader(FRAME_PROOF, 0, FrameConstants.SECP256K1_VERIFIER, 6_000, 0).push(elided));
-        if (req.deploy.length != 0) {
-            frames.push(_frameHeader(FRAME_DEFAULT, 0, req.adapterFrames, 500_000, 1_500_000).push(req.deploy));
-        }
-        frames.push(_frameHeader(FRAME_VERIFY, FRAME_APPROVE_BOTH, proxy, 90_000, 0).push(req.verifyCalldata));
-        frames.push(_frameHeader(FrameConstants.SENDER, 0, proxy, 300_000, 500_000).push(req.action));
-        RLP.Encoder memory fees = RLP.encoder().push(uint256(2 ether)).push(uint256(1 gwei));
-        RLP.Encoder memory txData = RLP.encoder()
-            .push(sourceChainId)
-            .push(RLP.encoder())
-            .push(uint256(req.nonce))
-            .push(proxy)
-            .push(frames)
-            .push(fees)
-            .push(RLP.encoder());
-        return keccak256(bytes.concat(hex"06", txData.encode()));
+        return keccak256(_frameTx(sourceChainId, proxy, req, true));
     }
 
-    /// @notice EIP-8141 RPC transaction ID (hashes full PROOF frame calldata including signature bytes).
+    /// @notice The typed transaction with the proof bytes in place, for the generic EIP-8141 reader.
+    function frameRaw(uint256 sourceChainId, address proxy, FramePayload memory req)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return _frameTx(sourceChainId, proxy, req, false);
+    }
+
+    /// @notice EIP-8141 compute_tx_hash at ethereum/EIPs@7dbd3287: keccak(0x06 || rlp([sig_hash, witness_hash]))
+    /// where witness_hash hashes the ordered digests of the proofs, each the data after its 64-byte claim.
     function frameTxId(uint256 sourceChainId, address proxy, FramePayload memory req) internal pure returns (bytes32) {
-        bytes memory fullProofData = abi.encodePacked(req.key, bytes32(0), req.proof);
-        RLP.Encoder memory frames = RLP.encoder()
-            .push(_frameHeader(FRAME_PROOF, 0, FrameConstants.SECP256K1_VERIFIER, 6_000, 0).push(fullProofData));
-        if (req.deploy.length != 0) {
-            frames.push(_frameHeader(FRAME_DEFAULT, 0, req.adapterFrames, 500_000, 1_500_000).push(req.deploy));
-        }
-        frames.push(_frameHeader(FRAME_VERIFY, FRAME_APPROVE_BOTH, proxy, 90_000, 0).push(req.verifyCalldata));
-        frames.push(_frameHeader(FrameConstants.SENDER, 0, proxy, 300_000, 500_000).push(req.action));
-        RLP.Encoder memory fees = RLP.encoder().push(uint256(2 ether)).push(uint256(1 gwei));
-        RLP.Encoder memory txData = RLP.encoder()
-            .push(sourceChainId)
-            .push(RLP.encoder())
-            .push(uint256(req.nonce))
-            .push(proxy)
-            .push(frames)
-            .push(fees)
-            .push(RLP.encoder());
-        return keccak256(bytes.concat(hex"06", txData.encode()));
+        bytes32[] memory digests = new bytes32[](1);
+        digests[0] = keccak256(req.proof);
+        return Eip8141Hash.txHash(frameSigHash(sourceChainId, proxy, req), digests);
+    }
+
+    /// @dev Prospective extension: the signed opt-in tag commits to the portable checkpoint as well.
+    function orderedScope(bytes32 scope, bytes32 priorState) internal pure returns (bytes32) {
+        return keccak256(abi.encode(PORTABLE_ORDER_TYPEHASH, scope, priorState));
     }
 
     function encodeOptInSuffix(bytes memory payload, bytes32 chainScope) internal pure returns (bytes memory) {
@@ -415,7 +342,7 @@ library PortableDigestLib {
         return (true, scope);
     }
 
-    /// @notice Encodes explicit cross-chain opt-in inside the 192-bit EntryPoint nonce key (0 extra signatures).
+    /// @notice Explicit cross-chain opt-in inside the 192-bit EntryPoint nonce key.
     /// Layout: [OPT_IN_MAGIC (32b) | scopeTag160 (160b) | seq (64b)]
     function encodeOptInNonce(bytes32 chainScope, uint64 seq) internal pure returns (uint256) {
         return (uint256(uint32(OPT_IN_MAGIC)) << 224) | (uint256(uint160(uint256(chainScope))) << 64) | uint256(seq);
@@ -444,27 +371,16 @@ library PortableDigestLib {
         return false;
     }
 
-    function scopeTagAllows(bytes20 scopeTag, uint256 destChainId, uint256[] memory allowedChainIds)
-        internal
-        pure
-        returns (bool)
-    {
-        if (scopeTag == bytes20(0)) return false;
-        if (scopeTag == bytes20(uint160(uint256(ANY_CHAIN_SCOPE)))) return true;
-        bytes32 full = chainAllowlistScope(allowedChainIds);
-        if (scopeTag != bytes20(uint160(uint256(full)))) return false;
-        for (uint256 i; i < allowedChainIds.length; ++i) {
-            if (allowedChainIds[i] == destChainId) return true;
+    function hashPortableChanges(PortableChange[] memory changes) internal pure returns (bytes32) {
+        bytes32[] memory hashes = new bytes32[](changes.length);
+        for (uint256 i; i < changes.length; ++i) {
+            hashes[i] = changeHash(changes[i]);
         }
-        return false;
+        return keccak256(abi.encodePacked(hashes));
     }
 
-    function hashPortableChanges(PortableChange[] memory changes) internal pure returns (bytes32) {
-        bytes memory packed;
-        for (uint256 i; i < changes.length; ++i) {
-            packed = bytes.concat(packed, keccak256(abi.encode(changes[i].kind, keccak256(changes[i].data))));
-        }
-        return keccak256(packed);
+    function changeHash(PortableChange memory change) internal pure returns (bytes32) {
+        return keccak256(abi.encode(change.kind, keccak256(change.data)));
     }
 
     function portableDomain(address account) internal pure returns (bytes32) {
@@ -503,19 +419,43 @@ library PortableDigestLib {
     }
 }
 
-/// @notice Prototype delegatecall recovery module testing Approaches 1, 2, and 3 on real proxy storage.
-/// @dev Lives strictly in tests. Does not modify production contracts, storage layout, or address derivation.
+/// @notice Prototype delegatecall recovery module for Approaches 1, 2 and 3 on real proxy storage.
+/// @dev Lives strictly in tests. The policy, home identity and evidence sources are fixed when the module is
+/// deployed, so an importer cannot choose a weaker check. Each destination installs the module it trusts.
 contract PortableRecoveryModule is KeyConfig {
-    using PortableDigestLib for *;
+    enum Policy {
+        // Original or detached signatures plus finalized transition evidence, including the index attestation.
+        Indexed,
+        // Reviewed control: original signatures, raw evidence, source nonce must equal the destination nonce.
+        StrictLocal,
+        // Reviewed diagnostic: original signatures, raw evidence, no ordering at all.
+        Relaxed,
+        // Prospective extension: original signatures whose opt-in tag commits to the portable checkpoint,
+        // plus finalized transition evidence without the index attestation.
+        SignedOrder,
+        // Signatures and portable sequence only. No execution evidence.
+        SignaturesOnly,
+        // Detached signatures over the prior configuration with no sequence.
+        PriorOnly,
+        // Finalized home-chain state.
+        Home
+    }
 
-    uint256 internal constant MAX_HOME_PROOF_AGE = 1 hours;
+    struct Config {
+        Policy policy;
+        bool perChange;
+        uint256 checkpoint;
+        uint256 homeChain;
+        address homeAccount;
+        address aa;
+        address secpVerifier;
+        MockExecutionProofVerifier execution;
+        MockStateProofVerifier state;
+    }
 
     struct RecoveryState {
-        uint256 portableSeq;
+        uint256 imported;
         uint256 lastSyncedBlock;
-        uint256 trustedHomeChainId;
-        address trustedHomeAccount;
-        address stateProofVerifier;
     }
 
     struct DecodedStep {
@@ -528,6 +468,22 @@ contract PortableRecoveryModule is KeyConfig {
         bool hasDeclaredUpdateNonce;
     }
 
+    uint256 internal constant MAX_HOME_PROOF_AGE = 1 hours;
+
+    address private immutable MODULE = address(this);
+    Policy private immutable POLICY;
+    // Sequencing unit: one per batch, or one per portable change (which matches updateNonce increments).
+    bool private immutable PER_CHANGE;
+    // The destination's portable sequence when the module was installed.
+    uint256 private immutable CHECKPOINT;
+    uint256 private immutable HOME_CHAIN;
+    address private immutable HOME_ACCOUNT;
+    address private immutable AA;
+    address private immutable SECP_VERIFIER;
+    MockExecutionProofVerifier private immutable EXECUTION;
+    MockStateProofVerifier private immutable STATE;
+
+    error PolicyDisabled();
     error NonDesignatedUpdate();
     error DigestMismatch();
     error InvalidStepSignature();
@@ -542,7 +498,33 @@ contract PortableRecoveryModule is KeyConfig {
     error StaleBlockNumber();
     error StaleProofTimestamp();
     error InvalidStateProof();
-    error AlreadyConfigured();
+
+    constructor(Config memory c) {
+        POLICY = c.policy;
+        PER_CHANGE = c.perChange;
+        CHECKPOINT = c.checkpoint;
+        HOME_CHAIN = c.homeChain;
+        HOME_ACCOUNT = c.homeAccount;
+        AA = c.aa;
+        SECP_VERIFIER = c.secpVerifier;
+        EXECUTION = c.execution;
+        STATE = c.state;
+    }
+
+    function descriptor() public view returns (AccountModular.Transport memory) {
+        bytes4[] memory selectors;
+        if (POLICY == Policy.Home) {
+            selectors = new bytes4[](2);
+            selectors[0] = this.syncFromHome.selector;
+            selectors[1] = this.lastSyncedBlock.selector;
+        } else {
+            selectors = new bytes4[](3);
+            selectors[0] = this.importOriginalHistory.selector;
+            selectors[1] = this.importPortableUpdates.selector;
+            selectors[2] = this.portableSeq.selector;
+        }
+        return AccountModular.Transport(MODULE, selectors, address(0));
+    }
 
     function _recovery() private pure returns (RecoveryState storage state) {
         bytes32 slot = PortableDigestLib.RECOVERY_SLOT;
@@ -551,90 +533,157 @@ contract PortableRecoveryModule is KeyConfig {
         }
     }
 
-    function portableSeq() external view returns (uint256) {
-        return _recovery().portableSeq;
+    function portableSeq() public view returns (uint256) {
+        return CHECKPOINT + _recovery().imported;
     }
 
     function lastSyncedBlock() external view returns (uint256) {
         return _recovery().lastSyncedBlock;
     }
 
-    function configureHomeChain(uint256 homeChainId, address homeAccount, address stateProofVerifier) external {
-        require(msg.sender == address(this), AccountUpdates.Unauthorized());
-        RecoveryState storage r = _recovery();
-        require(r.trustedHomeAccount == address(0), AlreadyConfigured());
-        r.trustedHomeChainId = homeChainId;
-        r.trustedHomeAccount = homeAccount;
-        r.stateProofVerifier = stateProofVerifier;
-    }
-
-    function setInitialPortableSeq(uint256 seq) external {
-        require(msg.sender == address(this), AccountUpdates.Unauthorized());
-        _recovery().portableSeq = seq;
-    }
-
     // =========================================================================
-    // Approach 1: Original signed history (strict 4-stage verification)
+    // Approach 1: original signed history
     // =========================================================================
 
-    function importOriginalHistory(
-        PortableDigestLib.OriginalStep[] calldata steps,
-        bool requireExecutionProof,
-        address executionProofVerifier,
-        bool enforceLocalNonceMatch,
-        AccountModular.Transport[] calldata localTransports
-    ) external {
+    /// @return lookupGas Instrumentation only: gas spent inside the mocked evidence lookups.
+    function importOriginalHistory(PortableDigestLib.OriginalStep[] calldata steps)
+        external
+        returns (uint256 lookupGas)
+    {
+        require(POLICY != Policy.Home && POLICY != Policy.PriorOnly, PolicyDisabled());
         require(steps.length != 0, NonDesignatedUpdate());
         for (uint256 i; i < steps.length; ++i) {
-            _applyOriginalStep(
-                steps[i], requireExecutionProof, executionProofVerifier, enforceLocalNonceMatch, localTransports
-            );
+            lookupGas += _importOriginal(steps[i]);
         }
     }
 
-    function _applyOriginalStep(
-        PortableDigestLib.OriginalStep calldata step,
-        bool requireExecutionProof,
-        address executionProofVerifier,
-        bool enforceLocalNonceMatch,
-        AccountModular.Transport[] calldata localTransports
-    ) private {
-        // Stage 1: Decode ONLY designated account changes (never execute app calls or opaque initData).
+    function _importOriginal(PortableDigestLib.OriginalStep calldata step) private returns (uint256 lookupGas) {
+        // Stage 1: decode only designated account changes. Application calls and initData are never run.
         DecodedStep memory decoded = _decodeOriginalStep(step);
-
-        // Verify continuity against current destination state.
         Signer[] memory current = _signers();
-        address currentImpl = ERC1967Utils.getImplementation();
-        if (step.context.verifyingContract != address(this)) revert StateMismatch();
-        if (step.context.priorImplementation != currentImpl) revert StateMismatch();
-        if (keccak256(abi.encode(step.context.priorSigners)) != keccak256(abi.encode(current))) {
-            revert StateMismatch();
+        address impl = ERC1967Utils.getImplementation();
+        require(
+            step.context.sourceChainId == HOME_CHAIN && step.context.verifyingContract == address(this)
+                && address(this) == HOME_ACCOUNT && step.context.priorImplementation == impl
+                && keccak256(abi.encode(step.context.priorSigners)) == keccak256(abi.encode(current)),
+            StateMismatch()
+        );
+        if (POLICY == Policy.StrictLocal) {
+            require(step.context.priorUpdateNonce == updateNonce(), SequenceMismatch());
         }
-        if (enforceLocalNonceMatch) {
-            if (step.context.priorUpdateNonce != updateNonce()) revert SequenceMismatch();
-            if (decoded.hasDeclaredUpdateNonce && decoded.declaredUpdateNonce != updateNonce()) {
-                revert SequenceMismatch();
-            }
-        }
-
-        // Stage 2: Recompute the actual source digest and verify current signer(s) + incoming key proofs.
+        // Stage 2: recompute the source digest from the exact source context and verify the signatures.
+        // The source nonce is used as recorded. The destination nonce is never substituted.
         bytes32 digest = _recomputeAndVerifyOriginal(step, decoded, current);
+        require(
+            !decoded.hasDeclaredUpdateNonce || decoded.declaredUpdateNonce == step.context.priorUpdateNonce,
+            StateMismatch()
+        );
+        // Stage 3: the signed bytes must carry cross-chain consent (and, for SignedOrder, the checkpoint).
+        uint256 seq = portableSeq();
+        _requireOriginalCrossChainScope(step, Transition.state(impl, seq, current));
+        // Stage 4: finalized source evidence for the original digest.
+        if (POLICY != Policy.SignaturesOnly) {
+            lookupGas = _evidence(digest, step.postAuthorityHash, decoded, current, impl, seq);
+        }
+        _applyDecodedChanges(decoded);
+        // The reviewed controls never advanced the portable sequence. SignaturesOnly has nothing to order by.
+        if (POLICY == Policy.Indexed || POLICY == Policy.SignedOrder) _advance(decoded);
+    }
 
-        // Stage 3: Establish cross-chain permission (explicit opt-in in the signed payload).
-        _requireOriginalCrossChainScope(step);
+    // =========================================================================
+    // Approach 2: detached portable approvals
+    // =========================================================================
 
-        // Stage 4: Optional finalized source-chain execution proof (mocked verifier).
-        if (requireExecutionProof) {
-            require(
-                executionProofVerifier != address(0)
-                    && MockExecutionProofVerifier(executionProofVerifier)
-                        .isFinalized(step.context.sourceChainId, address(this), digest, step.postAuthorityHash),
-                MissingExecutionProof()
+    /// @dev A detached approval proves consent to a portable transition. Only the source observation proves
+    /// that the same transition happened. No detached digest is ever registered as executed.
+    function importPortableUpdates(PortableDigestLib.PortableStep[] calldata steps)
+        external
+        returns (uint256 lookupGas)
+    {
+        require(
+            POLICY == Policy.Indexed || POLICY == Policy.SignaturesOnly || POLICY == Policy.PriorOnly, PolicyDisabled()
+        );
+        require(steps.length != 0, NonDesignatedUpdate());
+        for (uint256 i; i < steps.length; ++i) {
+            lookupGas += _importDetached(steps[i]);
+        }
+    }
+
+    function _importDetached(PortableDigestLib.PortableStep calldata step) private returns (uint256 lookupGas) {
+        PortableDigestLib.PortableUpdate memory u = step.update;
+        require(
+            u.account == address(this) && address(this) == HOME_ACCOUNT && u.sourceChainId == HOME_CHAIN,
+            StateMismatch()
+        );
+        require(
+            PortableDigestLib.scopeAllows(u.chainScope, block.chainid, step.allowedChainIds), MissingCrossChainScope()
+        );
+        Signer[] memory current = _signers();
+        address impl = ERC1967Utils.getImplementation();
+        if (POLICY == Policy.PriorOnly) {
+            require(u.priorState == Transition.config(impl, current), StateMismatch());
+        } else {
+            require(u.portableSeq == portableSeq(), SequenceMismatch());
+            require(u.priorState == Transition.state(impl, u.portableSeq, current), StateMismatch());
+        }
+        require(
+            SignerLib.validate(current, PortableDigestLib.portableUpdateDigest(u), step.signatures),
+            InvalidStepSignature()
+        );
+        DecodedStep memory decoded = _decodePortableChanges(u.changes);
+        if (decoded.hasSigners) {
+            _verifyIncomingProofs(
+                current, decoded.nextSigners, decoded.keyProofs, true, 0, u.priorState, u.portableSeq, u.chainScope
             );
         }
+        if (POLICY == Policy.Indexed) {
+            lookupGas = _evidence(step.originalDigest, bytes32(0), decoded, current, impl, u.portableSeq);
+        }
+        _applyDecodedChanges(decoded);
+        if (POLICY != Policy.PriorOnly) _advance(decoded);
+    }
 
-        // Apply designated account changes locally (with destination-local implementation resolution & setup).
-        _applyDecodedChanges(decoded, localTransports);
+    /// @dev Raw evidence (reviewed controls): the original digest executed with the claimed post-authority.
+    /// Transition evidence: the observed source transition maps to exactly the changes being applied here,
+    /// from the destination's current configuration. Indexed additionally checks the attested position.
+    function _evidence(
+        bytes32 digest,
+        bytes32 expectedPost,
+        DecodedStep memory decoded,
+        Signer[] memory current,
+        address impl,
+        uint256 seq
+    ) private view returns (uint256 lookupGas) {
+        uint256 before = gasleft();
+        MockExecutionProofVerifier.Evidence memory e = EXECUTION.lookup(HOME_CHAIN, address(this), digest);
+        lookupGas = before - gasleft();
+        require(e.postAuthority != 0, MissingExecutionProof());
+        if (POLICY == Policy.StrictLocal || POLICY == Policy.Relaxed) {
+            require(e.postAuthority == expectedPost, MissingExecutionProof());
+            return lookupGas;
+        }
+        require(e.priorConfig == Transition.config(impl, current), StateMismatch());
+        require(e.rotate == decoded.hasSigners && e.migrate == decoded.hasImplementation, StateMismatch());
+        require(
+            e.resultConfig
+                == Transition.config(
+                    decoded.hasImplementation ? decoded.nextImplementation : impl,
+                    decoded.hasSigners ? decoded.nextSigners : current
+                ),
+            StateMismatch()
+        );
+        if (POLICY == Policy.Indexed) {
+            uint256 attested = PER_CHANGE ? e.changes - _count(decoded) : e.batches - 1;
+            require(attested == seq, SequenceMismatch());
+        }
+    }
+
+    function _count(DecodedStep memory decoded) private pure returns (uint256) {
+        return (decoded.hasSigners ? 1 : 0) + (decoded.hasImplementation ? 1 : 0);
+    }
+
+    function _advance(DecodedStep memory decoded) private {
+        _recovery().imported += PER_CHANGE ? _count(decoded) : 1;
     }
 
     function _decodeOriginalStep(PortableDigestLib.OriginalStep calldata step)
@@ -656,7 +705,7 @@ contract PortableRecoveryModule is KeyConfig {
                     decoded.hasSigners = true;
                 } else if (sel == Bootloader.migrate.selector) {
                     require(!decoded.hasImplementation, NonDesignatedUpdate());
-                    // Opaque initData is intentionally discarded and NEVER replayed on destination.
+                    // Opaque initData is intentionally discarded and never replayed on the destination.
                     (decoded.nextImplementation,) = abi.decode(_sliceFrom4(callData), (address, bytes));
                     decoded.hasImplementation = true;
                 } else {
@@ -671,7 +720,6 @@ contract PortableRecoveryModule is KeyConfig {
             return _decodeExecuteUpdates(f.action);
         }
 
-        // USEROP_VALIDATION_UPDATE
         PortableDigestLib.UserOpPayload memory u = abi.decode(step.originalPayload, (PortableDigestLib.UserOpPayload));
         bytes memory sig = u.op.signature;
         require(sig.length >= 8 && _selector(sig) == UPDATE_VERSION, NonDesignatedUpdate());
@@ -680,9 +728,8 @@ contract PortableRecoveryModule is KeyConfig {
             changeLen := shr(224, mload(add(sig, 36)))
         }
         require(8 + uint256(changeLen) <= sig.length, NonDesignatedUpdate());
-        bytes memory change = _slice(sig, 8, uint256(changeLen));
-        // u.op.callData (application calls / payments) is intentionally NEVER decoded for execution.
-        return _decodeExecuteUpdates(change);
+        // u.op.callData (application calls and payments) is never decoded for execution.
+        return _decodeExecuteUpdates(_slice(sig, 8, uint256(changeLen)));
     }
 
     function _decodeExecuteUpdates(bytes memory action) private pure returns (DecodedStep memory decoded) {
@@ -714,7 +761,7 @@ contract PortableRecoveryModule is KeyConfig {
                 decoded.hasSigners = true;
             } else if (sel == AccountUpdates.updateImplementation.selector || sel == AccountUpdates.migrate.selector) {
                 require(!decoded.hasImplementation, NonDesignatedUpdate());
-                // Opaque initData is intentionally NOT replayed on destination.
+                // Opaque initData is intentionally not replayed on the destination.
                 (address target, bytes memory initData) = abi.decode(_sliceFrom4(callData), (address, bytes));
                 require(
                     keccak256(_sliceFrom4(callData)) == keccak256(abi.encode(target, initData)), NonDesignatedUpdate()
@@ -747,7 +794,7 @@ contract PortableRecoveryModule is KeyConfig {
             require(SignerLib.validate(current, digest, step.proofs), InvalidStepSignature());
         } else if (step.kind == PortableDigestLib.OriginalStepKind.FRAMES_TX) {
             PortableDigestLib.FramePayload memory f = abi.decode(step.originalPayload, (PortableDigestLib.FramePayload));
-            // Verify VERIFY frame calldata binds the exact prior source authority.
+            // The VERIFY frame binds the exact prior source authority.
             bytes memory verifyData = f.verifyCalldata;
             require(
                 verifyData.length >= 36 && _selector(verifyData) == TransportFrames.verifyFrame.selector,
@@ -758,18 +805,20 @@ contract PortableRecoveryModule is KeyConfig {
                 verifyAuth := mload(add(verifyData, 36))
             }
             require(verifyAuth == priorAuth, StateMismatch());
-            // Recompute canonical EIP-8141 sig_hash (NOT RPC tx_hash).
+            // The PROOF signs EIP-8141 compute_sig_hash, never the identifying transaction hash.
             digest = PortableDigestLib.frameSigHash(step.context.sourceChainId, step.context.verifyingContract, f);
             require(digest == step.claimedHash, DigestMismatch());
-            // Verify secp256k1 PROOF frame signature against current single ECDSA signer.
             bytes memory proofBytes = f.proof;
             require(keccak256(step.proofs) == keccak256(proofBytes), InvalidStepSignature());
             require(
-                current.length == 1 && current[0].key.length == 20 && proofBytes.length == 65, InvalidStepSignature()
+                current.length == 1 && address(current[0].verifier) == SECP_VERIFIER && current[0].key.length == 20
+                    && proofBytes.length == 65,
+                InvalidStepSignature()
             );
             address expectedAddr = address(bytes20(current[0].key));
             require(f.key == bytes32(uint256(uint160(expectedAddr))), InvalidStepSignature());
             uint8 v = uint8(proofBytes[0]);
+            require(v <= 1, InvalidStepSignature());
             bytes32 r;
             bytes32 s;
             assembly ("memory-safe") {
@@ -801,137 +850,45 @@ contract PortableRecoveryModule is KeyConfig {
 
         if (decoded.hasSigners) {
             _verifyIncomingProofs(
-                current,
-                decoded.nextSigners,
-                decoded.keyProofs,
-                step.context.sourceChainId,
-                step.context.verifyingContract,
-                priorAuth,
-                false,
-                0,
-                bytes32(0)
+                current, decoded.nextSigners, decoded.keyProofs, false, step.context.sourceChainId, priorAuth, 0, 0
             );
         }
     }
 
-    function _requireOriginalCrossChainScope(PortableDigestLib.OriginalStep calldata step) private view {
+    function _requireOriginalCrossChainScope(PortableDigestLib.OriginalStep calldata step, bytes32 prior) private view {
+        uint256[] memory ids = step.context.allowedChainIds;
+        bytes32 scope = ids.length == 0 ? PortableDigestLib.ANY_CHAIN_SCOPE : PortableDigestLib.chainAllowlistScope(ids);
+        require(PortableDigestLib.scopeAllows(scope, block.chainid, ids), MissingCrossChainScope());
+        if (POLICY == Policy.SignedOrder) scope = PortableDigestLib.orderedScope(scope, prior);
+
+        if (step.kind == PortableDigestLib.OriginalStepKind.USEROP_VALIDATION_UPDATE) {
+            PortableDigestLib.UserOpPayload memory u =
+                abi.decode(step.originalPayload, (PortableDigestLib.UserOpPayload));
+            (bool ok, bytes20 tag) = PortableDigestLib.extractNonceOptIn(u.op.nonce);
+            require(ok && tag == bytes20(uint160(uint256(scope))), MissingCrossChainScope());
+            return;
+        }
+
+        bytes memory tagged;
+        uint256 len;
         if (step.kind == PortableDigestLib.OriginalStepKind.BOOTLOADER_FIRST_USE) {
             PortableDigestLib.BootloaderPayload memory p =
                 abi.decode(step.originalPayload, (PortableDigestLib.BootloaderPayload));
-            // Look for explicit opt-in suffix on migrate's initData (covered by Execute signature).
             bytes memory lastCall = p.calls[p.calls.length - 1];
             require(_selector(lastCall) == Bootloader.migrate.selector, MissingCrossChainScope());
-            (, bytes memory initData) = abi.decode(_sliceFrom4(lastCall), (address, bytes));
+            (, tagged) = abi.decode(_sliceFrom4(lastCall), (address, bytes));
             require(
-                initData.length >= 4 && _selector(initData) == AccountModular.activate.selector,
-                MissingCrossChainScope()
+                tagged.length >= 4 && _selector(tagged) == AccountModular.activate.selector, MissingCrossChainScope()
             );
-            (bytes32 expSigner, AccountModular.Transport[] memory transports) =
-                abi.decode(_sliceFrom4(initData), (bytes32, AccountModular.Transport[]));
-            uint256 canonicalLen = abi.encodeCall(AccountModular.activate, (expSigner, transports)).length;
-            (bool hasOptIn, bytes32 scope) = PortableDigestLib.extractTrailingOptIn(initData, canonicalLen);
-            require(
-                hasOptIn && PortableDigestLib.scopeAllows(scope, block.chainid, step.context.allowedChainIds),
-                MissingCrossChainScope()
-            );
-            return;
-        }
-
-        if (step.kind == PortableDigestLib.OriginalStepKind.FRAMES_TX) {
-            PortableDigestLib.FramePayload memory f = abi.decode(step.originalPayload, (PortableDigestLib.FramePayload));
-            // Look for explicit opt-in suffix on verifyFrame calldata (covered by EIP-8141 sig_hash).
-            (bool hasOptIn, bytes32 scope) = PortableDigestLib.extractTrailingOptIn(f.verifyCalldata, 36);
-            require(
-                hasOptIn && PortableDigestLib.scopeAllows(scope, block.chainid, step.context.allowedChainIds),
-                MissingCrossChainScope()
-            );
-            return;
-        }
-
-        // USEROP_VALIDATION_UPDATE: check 192-bit EntryPoint nonce key opt-in tag (covered by userOpHash).
-        PortableDigestLib.UserOpPayload memory u = abi.decode(step.originalPayload, (PortableDigestLib.UserOpPayload));
-        (bool ok, bytes20 scopeTag) = PortableDigestLib.extractNonceOptIn(u.op.nonce);
-        require(
-            ok && PortableDigestLib.scopeTagAllows(scopeTag, block.chainid, step.context.allowedChainIds),
-            MissingCrossChainScope()
-        );
-    }
-
-    // =========================================================================
-    // Approach 2: Transport-independent portable update digest
-    // =========================================================================
-
-    function importPortableUpdates(
-        PortableDigestLib.PortableStep[] calldata steps,
-        bool requireExecutionProof,
-        address executionProofVerifier,
-        bool priorStateOnlyMode,
-        AccountModular.Transport[] calldata localTransports
-    ) external {
-        require(steps.length != 0, NonDesignatedUpdate());
-        for (uint256 i; i < steps.length; ++i) {
-            _applyPortableStep(
-                steps[i], requireExecutionProof, executionProofVerifier, priorStateOnlyMode, localTransports
-            );
-        }
-    }
-
-    function _applyPortableStep(
-        PortableDigestLib.PortableStep calldata step,
-        bool requireExecutionProof,
-        address executionProofVerifier,
-        bool priorStateOnlyMode,
-        AccountModular.Transport[] calldata localTransports
-    ) private {
-        PortableDigestLib.PortableUpdate memory u = step.update;
-        require(u.account == address(this), StateMismatch());
-        require(
-            PortableDigestLib.scopeAllows(u.chainScope, block.chainid, step.allowedChainIds), MissingCrossChainScope()
-        );
-
-        Signer[] memory current = _signers();
-        address currentImpl = ERC1967Utils.getImplementation();
-        uint256 currentSeq = _recovery().portableSeq;
-
-        if (priorStateOnlyMode) {
-            // Deliberately omits sequence number to test replay under return-to-prior-signer-list.
-            require(u.priorState == PortableDigestLib.portableStateNoSeq(currentImpl, current), StateMismatch());
+            (bytes32 signerHash, AccountModular.Transport[] memory transports) =
+                abi.decode(_sliceFrom4(tagged), (bytes32, AccountModular.Transport[]));
+            len = abi.encodeCall(AccountModular.activate, (signerHash, transports)).length;
         } else {
-            require(u.portableSeq == currentSeq, SequenceMismatch());
-            require(u.priorState == PortableDigestLib.portableState(currentImpl, currentSeq, current), StateMismatch());
+            tagged = abi.decode(step.originalPayload, (PortableDigestLib.FramePayload)).verifyCalldata;
+            len = 36;
         }
-
-        bytes32 digest = PortableDigestLib.portableUpdateDigest(u);
-        require(SignerLib.validate(current, digest, step.signatures), InvalidStepSignature());
-
-        if (requireExecutionProof) {
-            require(
-                executionProofVerifier != address(0)
-                    && MockExecutionProofVerifier(executionProofVerifier)
-                        .isFinalized(u.sourceChainId, address(this), digest, step.postAuthorityHash),
-                MissingExecutionProof()
-            );
-        }
-
-        DecodedStep memory decoded = _decodePortableChanges(u.changes);
-        if (decoded.hasSigners) {
-            _verifyIncomingProofs(
-                current,
-                decoded.nextSigners,
-                decoded.keyProofs,
-                0,
-                address(this),
-                u.priorState,
-                true,
-                u.portableSeq,
-                u.chainScope
-            );
-        }
-
-        _applyDecodedChanges(decoded, localTransports);
-        if (!priorStateOnlyMode) {
-            ++_recovery().portableSeq;
-        }
+        (bool optedIn, bytes32 signedScope) = PortableDigestLib.extractTrailingOptIn(tagged, len);
+        require(optedIn && signedScope == scope, MissingCrossChainScope());
     }
 
     function _decodePortableChanges(PortableDigestLib.PortableChange[] memory changes)
@@ -945,74 +902,73 @@ contract PortableRecoveryModule is KeyConfig {
                 require(!decoded.hasSigners && !decoded.hasImplementation, NonDesignatedUpdate());
                 (decoded.nextSigners, decoded.keyProofs) = abi.decode(changes[i].data, (Signer[], bytes[]));
                 decoded.hasSigners = true;
-            } else if (changes[i].kind == PortableDigestLib.PortableChangeKind.SET_IMPLEMENTATION) {
+            } else {
                 require(!decoded.hasImplementation, NonDesignatedUpdate());
                 decoded.nextImplementation = abi.decode(changes[i].data, (address));
                 decoded.hasImplementation = true;
-            } else {
-                revert NonDesignatedUpdate();
             }
         }
     }
 
     // =========================================================================
-    // Approach 3: Home-chain state proof (mocked finalized storage proof oracle)
+    // Approach 3: finalized home-chain state
     // =========================================================================
 
-    function syncFromHome(
-        PortableDigestLib.HomeStateProof calldata proof,
-        AccountModular.Transport[] calldata localTransports
-    ) external {
-        RecoveryState storage r = _recovery();
+    /// @dev The trusted home and the evidence source are part of the installed module configuration.
+    function syncFromHome(HomeStateProof calldata proof) external returns (uint256 lookupGas) {
         require(
-            proof.homeChainId == r.trustedHomeChainId && proof.homeAccount == r.trustedHomeAccount
-                && r.trustedHomeAccount != address(0),
+            POLICY == Policy.Home && proof.homeChainId == HOME_CHAIN && proof.homeAccount == HOME_ACCOUNT,
             UntrustedHome()
         );
+        RecoveryState storage r = _recovery();
         require(proof.blockNumber > r.lastSyncedBlock, StaleBlockNumber());
-        require(r.stateProofVerifier != address(0), InvalidStateProof());
 
-        (bool okSigners, bool finalizedSigners, uint256 tsSigners) = MockStateProofVerifier(r.stateProofVerifier)
-            .verifySignerStorage(
-                proof.homeChainId, proof.homeAccount, proof.blockNumber, proof.signers, proof.homeUpdateNonce
-            );
-        require(okSigners, InvalidStateProof());
-        require(finalizedSigners, UnfinalizedProof());
-        require(block.timestamp <= tsSigners + MAX_HOME_PROOF_AGE, StaleProofTimestamp());
+        uint256 before = gasleft();
+        (MockStateProofVerifier.Snapshot memory snap, uint256 latest) =
+            STATE.lookup(HOME_CHAIN, HOME_ACCOUNT, proof.blockNumber);
+        lookupGas = before - gasleft();
+        require(
+            snap.timestamp != 0 && snap.signerStorage == keccak256(abi.encode(proof.signers, proof.homeUpdateNonce))
+                && snap.timestamp == proof.timestamp,
+            InvalidStateProof()
+        );
+        require(snap.finalized, UnfinalizedProof());
+        // A finalized but superseded home state is stale.
+        require(proof.blockNumber == latest, StaleBlockNumber());
+        require(
+            snap.timestamp <= block.timestamp && block.timestamp <= snap.timestamp + MAX_HOME_PROOF_AGE,
+            StaleProofTimestamp()
+        );
 
         _checkSignersMemory(proof.signers);
-        _setSigners(proof.signers);
-        ++_layout().updateNonce;
-
-        // A proof of SIGNER_STORAGE (B) alone does NOT establish V2; a separate ERC-1967 implementation proof is required.
+        if (keccak256(abi.encode(_signers())) != keccak256(abi.encode(proof.signers))) {
+            _setSigners(proof.signers);
+            ++_layout().updateNonce;
+        }
+        // Proof of the signer namespace alone never establishes the implementation.
         if (proof.includeImplementation) {
-            (bool okImpl, bool finalizedImpl,) = MockStateProofVerifier(r.stateProofVerifier)
-                .verifyImplementationSlot(
-                    proof.homeChainId,
-                    proof.homeAccount,
-                    proof.blockNumber,
-                    proof.homeImplementation,
-                    proof.homeImplementationCodeHash
-                );
-            require(okImpl && finalizedImpl, InvalidStateProof());
+            require(
+                snap.implementation
+                    == keccak256(abi.encode(proof.homeImplementation, proof.homeImplementationCodeHash)),
+                InvalidStateProof()
+            );
             require(
                 proof.homeImplementation.code.length != 0
                     && proof.homeImplementation.codehash == proof.homeImplementationCodeHash,
                 IncompatibleImplementation()
             );
-            _applyImplementationLocally(proof.homeImplementation, proof.signers, localTransports);
+            if (proof.homeImplementation != ERC1967Utils.getImplementation()) {
+                _applyImplementationLocally(proof.homeImplementation, proof.signers);
+            }
         }
-
         r.lastSyncedBlock = proof.blockNumber;
     }
 
     // =========================================================================
-    // Shared local state-transition & implementation resolution
+    // Shared local state transition and implementation resolution
     // =========================================================================
 
-    function _applyDecodedChanges(DecodedStep memory decoded, AccountModular.Transport[] calldata localTransports)
-        private
-    {
+    function _applyDecodedChanges(DecodedStep memory decoded) private {
         Signer[] memory effectiveSigners = _signers();
         if (decoded.hasSigners) {
             _checkSignersMemory(decoded.nextSigners);
@@ -1021,17 +977,14 @@ contract PortableRecoveryModule is KeyConfig {
             effectiveSigners = decoded.nextSigners;
         }
         if (decoded.hasImplementation) {
-            _applyImplementationLocally(decoded.nextImplementation, effectiveSigners, localTransports);
+            _applyImplementationLocally(decoded.nextImplementation, effectiveSigners);
         }
     }
 
-    function _applyImplementationLocally(
-        address targetImpl,
-        Signer[] memory effectiveSigners,
-        AccountModular.Transport[] calldata localTransports
-    ) private {
+    /// @dev Resolves the implementation on this chain and, on a chain where the account was never activated,
+    /// activates it with this chain's own transports (ERC-4337 and this module). Source initData never runs.
+    function _applyImplementationLocally(address targetImpl, Signer[] memory effectiveSigners) private {
         require(targetImpl != address(this) && targetImpl.code.length != 0, IncompatibleImplementation());
-        // Resolve compatibility locally via checkSigners on the implementation contract itself.
         require(AccountAuth(targetImpl).checkSigners(effectiveSigners) == SIGNER_STORAGE, IncompatibleImplementation());
         require(
             ERC165Checker.supportsInterface(targetImpl, type(IAccountSigner).interfaceId), IncompatibleImplementation()
@@ -1040,9 +993,10 @@ contract PortableRecoveryModule is KeyConfig {
         bytes32 expectedSignerHash = keccak256(abi.encode(effectiveSigners));
         ++_layout().updateNonce;
         ERC1967Utils.upgradeToAndCall(targetImpl, "");
-
-        // Fresh destination chain: run destination-local activation with destination-local transports (never source initData).
         if (StorageSlot.getBytes32Slot(ACTIVATION_SLOT).value == 0) {
+            AccountModular.Transport[] memory localTransports = new AccountModular.Transport[](2);
+            localTransports[0] = TransportConfigs.erc4337(AA);
+            localTransports[1] = descriptor();
             Address.functionCall(
                 address(this), abi.encodeCall(AccountModular.activate, (expectedSignerHash, localTransports))
             );
@@ -1051,14 +1005,15 @@ contract PortableRecoveryModule is KeyConfig {
         require(IAccountSigner(address(this)).signerHash() == expectedSignerHash, IncompatibleImplementation());
     }
 
+    /// @dev Possession proofs for incoming signers: the source AcceptKey for original history, or the
+    /// chain-independent PortableAcceptKey for a detached update. Both bind the prior state and the new list.
     function _verifyIncomingProofs(
         Signer[] memory current,
         Signer[] memory next,
         bytes[] memory proofs,
+        bool portable,
         uint256 sourceChainId,
-        address verifyingContract,
         bytes32 priorState,
-        bool portableProof,
         uint256 seq,
         bytes32 chainScope
     ) private view {
@@ -1068,11 +1023,9 @@ contract PortableRecoveryModule is KeyConfig {
             if (_retained(current, next[i])) {
                 require(proofs[i].length == 0, InvalidKeyProof(i));
             } else {
-                bytes32 proofDigest = portableProof
-                    ? PortableDigestLib.portableAcceptKeyDigest(
-                        verifyingContract, priorState, seq, chainScope, nextHash, i
-                    )
-                    : PortableDigestLib.acceptKeyHash(sourceChainId, verifyingContract, priorState, nextHash, i);
+                bytes32 proofDigest = portable
+                    ? PortableDigestLib.portableAcceptKeyDigest(address(this), priorState, seq, chainScope, nextHash, i)
+                    : PortableDigestLib.acceptKeyHash(sourceChainId, address(this), priorState, nextHash, i);
                 require(proofs[i].length != 0 && SignerLib.verify(next[i], proofDigest, proofs[i]), InvalidKeyProof(i));
             }
         }
@@ -1116,33 +1069,32 @@ contract PortableRecoveryModule is KeyConfig {
     }
 }
 
-/// @notice Test-only prototype extension of Bootloader exposing a recovery entry point for fresh-chain tests.
-/// @dev Etched at `core` ONLY during fresh-chain prototype recovery tests so proxy address derivation is untouched.
-contract BootloaderRecoveryProto is AccountAuth {
-    address private immutable FACTORY_ADDR;
-    address private immutable CORE_ADDR;
+/// @notice SIMULATED Bootloader change: the unchanged Bootloader plus one permissionless recovery entry point.
+/// @dev Deployed by the fixture over the canonical Bootloader address on the destination only, with its
+/// constructor run at that address so SELF and FACTORY match the original. Every Bootloader path, including
+/// executeWithSignature for the initial signers, stays available. No production contract has this entry point.
+contract BootloaderRecoveryProto is Bootloader {
+    address private immutable MODULE;
 
-    constructor(address factoryAddr, address coreAddr) {
-        FACTORY_ADDR = factoryAddr;
-        CORE_ADDR = coreAddr;
+    constructor(address module) {
+        MODULE = module;
     }
 
-    function initializeBootloader(Signer[] calldata initial) external {
-        require(msg.sender == FACTORY_ADDR && address(this).code.length == 0, Bootloader.Unauthorized());
-        _setSigners(initial);
-    }
-
-    function signers() external view returns (Signer[] memory) {
-        return _signers();
-    }
-
-    function recoverVia(address recoveryModule, bytes calldata data) external returns (bytes memory) {
-        require(ERC1967Utils.getImplementation() == CORE_ADDR, Bootloader.Unauthorized());
-        return Address.functionDelegateCall(recoveryModule, data);
+    function recoverVia(bytes calldata data) external returns (uint256 lookupGas) {
+        require(ERC1967Utils.getImplementation() == SELF, Unauthorized());
+        bytes4 selector = bytes4(data);
+        require(
+            selector == PortableRecoveryModule.importOriginalHistory.selector
+                || selector == PortableRecoveryModule.importPortableUpdates.selector
+                || selector == PortableRecoveryModule.syncFromHome.selector,
+            Unauthorized()
+        );
+        return abi.decode(Address.functionDelegateCall(MODULE, data), (uint256));
     }
 }
 
-/// @notice Test-only Approach 3 follower starting with ZERO active local authority (empty signer list).
+/// @notice Separate-address control for Approach 3. It starts with no signers, so no key has authority, but the
+/// current factory cannot place it at the account's original address.
 contract ZeroAuthorityFollower is KeyConfig {
     address private immutable RECOVERY_MODULE;
 
@@ -1152,29 +1104,14 @@ contract ZeroAuthorityFollower is KeyConfig {
         RECOVERY_MODULE = recoveryModule;
     }
 
-    function initializeFollower(uint256 homeChainId, address homeAccount, address stateProofVerifier) external {
-        require(address(this).code.length == 0, AccountAuth.AlreadyInitialized());
-        PortableRecoveryModule.RecoveryState storage r;
-        bytes32 slot = PortableDigestLib.RECOVERY_SLOT;
-        assembly ("memory-safe") {
-            r.slot := slot
-        }
-        require(r.trustedHomeAccount == address(0), PortableRecoveryModule.AlreadyConfigured());
-        r.trustedHomeChainId = homeChainId;
-        r.trustedHomeAccount = homeAccount;
-        r.stateProofVerifier = stateProofVerifier;
-    }
-
     function signers() external view returns (Signer[] memory) {
         return _signers();
     }
 
-    function syncFromHome(
-        PortableDigestLib.HomeStateProof calldata proof,
-        AccountModular.Transport[] calldata localTransports
-    ) external {
-        Address.functionDelegateCall(
-            RECOVERY_MODULE, abi.encodeCall(PortableRecoveryModule.syncFromHome, (proof, localTransports))
+    function syncFromHome(HomeStateProof calldata proof) external returns (uint256 lookupGas) {
+        return abi.decode(
+            Address.functionDelegateCall(RECOVERY_MODULE, abi.encodeCall(PortableRecoveryModule.syncFromHome, (proof))),
+            (uint256)
         );
     }
 

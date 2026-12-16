@@ -1,124 +1,251 @@
-# Cross-Chain Account Update Portability Experiment
+# Cross-chain account update portability
 
-- **Repository / branch / commit tested:** `leekt/Bootloader`, branch `feat/portable-signers`, commit `2289319a223e3ef452859124ce1ecaea8c0767fb` (merged as `leekt/Bootloader#3` into `main` at `8b2f34b`, referencing `kassandraoftroy/lean-account#4`).
-- **Scope:** Prototype contracts, deterministic fixtures, and tests live strictly under `test/`. Production contracts (`src/`), ERC-7201 storage layout, and CREATE2 address derivation are unchanged.
-- **Core question:** *After retiring key A, can the user recover the current account (`V2` with ordered signer `[B]`) on another chain using evidence they already have, without signing with A again or repeating an application call?*
+**Question.** Can opt-in UserOp or Frames signatures that already exist authorize the same account update on another chain, with independent ordering and evidence that the update executed, without another signature from the retired key or a repeated payment?
 
-**Short answer:** **No on unmodified contracts and unmodified payloads** (source signatures bind `sourceChainId` and carry no cross-chain permission, and `Bootloader` / `AccountModular` have no import entry point). **Yes across all three prototyped recovery paths** once cross-chain scope, transport-independent portable digests, or home-chain state proofs are supported—reaching `V2` with `[B]`, zero remaining authority for `A`, zero destination payments, and a successful fresh destination UserOp from `B`.
+**Answer.**
 
----
+- **Ordering and execution: yes, if the destination trusts transition evidence (simulated).** Today's opt-in signatures carry the chain scope and nothing else. With an independent portable sequence and finalized evidence of each source transition, they reach V2 with `[B]` on a fresh or an existing destination. That takes no new signature from A, makes no destination payment, and holds when the source made a local transport change that the destination did not. The ordering comes from an index attestation added to the evidence. The signatures do not provide it.
+- **Ordering without an attestation: prospective only.** A small change to the opt-in tag would commit to the prior portable state, adding 0 signing actions. The signed bytes then order the import, and the index attestation is no longer needed. This only helps signatures made after wallets adopt the new tag.
+- **Protecting the original address from a leaked A: unsupported.** On any chain where the account at the original address still has `[A]`, a leaked A acts through the unchanged Bootloader or the account's own update path before any import runs. Evidence stops forged imports, but it does not stop A from using its own authority. Only a follower at a separate address starts with no authority, and that follower cannot reach the funds at the original address.
 
-## 1. Canonical History & Deployment Assumptions
+## Revisions tested
 
-Each test runs source (`chainId = 1`) and destination (`chainId = 8453`, plus `chainId = 10` for allowlist rejection) from independent clean snapshots (`vm.snapshotState` / `vm.revertToState`) with zero shared EVM storage.
+- Base: `leekt/Bootloader` `exp/portable-account-updates` at `d5b0a0e70dd93e3a0cb9d3da61530f6b86e7b628`. No later commits exist on the branch or on `main` (checked after `git fetch`).
+- All runs use the committed `src/` at `d5b0a0e`. A separate, uncommitted factory salt-nonce change that sat in the same working tree is not part of this experiment and was excluded.
+- This revision changes only:
+  - `test/PortableAccountUpdates.t.sol`
+  - `test/helpers/PortableHistoryBase.sol`
+  - `test/helpers/PortableUpdatePrototypes.sol`
+  - `test/helpers/PortableEvidence.sol` (new)
+  - `test/helpers/Eip8141Hash.sol` (new)
+  - `test/fixtures/eip8141-transaction-hash-vectors.json` (new, a verbatim copy of `ethereum/EIPs@7dbd3287` `assets/eip-8141/transaction-hash-vectors.json`)
+  - this report
+- It leaves the factory, the Bootloader, proxy address derivation and production storage unchanged.
 
-- **Counterfactual identity:** Both chains deploy `BootloaderFactory`, `Bootloader`, `Secp256k1Verifier`, `AccountModular` V1 (salt `0`), `AccountModular` V2 (salt `1`), `PaymentBox`, and `PortableRecoveryModule` through the same deterministic CREATE2 deployer (`0x4e59b44847b379578588920cA78FbF26c0B4956C`). `issuer.getAddress([A])` yields the identical counterfactual proxy address on every chain.
-- **Local implementation resolution & setup:** Importers **never** execute source application calls and **never** replay opaque `initData`. Instead, the destination resolves `V1`/`V2` locally (requiring deployed code, `AccountAuth(target).checkSigners(effectiveSigners) == SIGNER_STORAGE`, ERC-165 `IAccountSigner`, and `extcodehash` matching for state proofs) and executes destination-local `AccountModular.activate(expectedSignerHash, localTransports)` when activating from a fresh chain (installing only destination-local `Transport4337`, not source's `TransportFrames`).
+Claim labels used below:
 
-### Three-Step Source History
+- **Demonstrated:** runs on the real contracts in the fixture, with no mock on the path claimed.
+- **Simulated:** depends on a mock evidence verifier or on the Bootloader change below.
+- **Unsupported:** a test shows the canonical contracts cannot do it.
+- **Untested:** not covered.
 
-1. **Step 1 (ERC-4337 first use):** Installs `V1` with `[A]` and `[_aa(), _frames()]` via `Factory4337.createAccount`. The Bootloader installation approval (`installApproval`) and the UserOp execution signature (`op1.signature` over `marker.mark()`) are captured separately and asserted distinct.
-2. **Step 2 (Frames rotation `A -> B`):** Uses the repo's EIP-8141 `FrameSetup` harness to execute `executeUpdates(nonce, [updateSigners([B], [proofB])])`. Tests prove canonical EIP-8141 `sig_hash` (PROOF calldata elided to `[claim, 65]`) differs from the RPC transaction ID (`tx_hash`, full 129-byte PROOF calldata), and A's proof verifies **only** against `sig_hash`. After Step 2, key A is retired and never passed to any recovery path.
-3. **Step 3 (ERC-4337 migration `V1 -> V2` + payment):** A UserOp from `B` embeds `executeUpdates(nonce, [updateImplementation(V2, "")])` in `"BL01"` validation-update signature framing and calls `PaymentBox.pay{value: 0.1 ether}()`. Recorded logs prove `ImplementationUpdated` commits during `validateUserOp` **before** `PaymentReceived`, and the payment succeeds exactly once on source (`1` source payment, `0` destination payments).
+### `vm.etch` and other state overrides
 
----
+| Where | What | Why |
+| --- | --- | --- |
+| `PortableHistoryBase._installRecoveryBootloader` | Runs `BootloaderRecoveryProto`'s constructor at the canonical Bootloader address, with the factory as deployer, then etches the runtime. | **Simulated Bootloader change** for fresh destinations. `SELF` and `FACTORY` keep their canonical values, and `executeWithSignature` stays live. `recoverVia` delegatecalls one module fixed at construction and accepts only the three import selectors. This is the only override of production code. |
+| `AccountSetup._base` (existing harness) | Deterministic CREATE2 deployer; `vm.deal(proxy, 5 ether)` before deployment. | Same addresses on every chain; pre-funds the predicted address. |
+| `FrameSetup` and `PortableHistoryBase._processFrameCustomVerify` (existing harness pattern) | Secp256k1 model at the EIP-8141 verifier address; static-instruction helper; `vm.setNonce` for the frame nonce. | Models EIP-8141 execution, which the EVM in use does not implement. |
+| `_deployFollower` | `vm.deal(follower, 5 ether)` | The follower is funded separately. It never touches the original funds. |
 
-## 2. Comparison of the Three Approaches
+## What happened to the reviewed version
 
-### Measured Prototype Costs vs. Unimplemented Costs
+The reviewed tests passed, but several of them did not show what the report claimed. Each item below has a control or a replacement test.
 
-Measured in `testMeasureCalldataStorageWritesAndGas` on the canonical 3-step history (ECDSA single-signer). **Unimplemented / mocked verification costs are explicitly excluded** from the gas and calldata columns below:
-- Approaches 1 & 2 (`requireExecutionProof = true`) query `MockExecutionProofVerifier` (a single `SLOAD` lookup). Real source-chain finalized execution proofs (receipt/storage MPT inclusion + consensus/light-client/bridge verification) add substantial calldata and ~50k–300k+ gas depending on bridge architecture.
-- Approach 3 queries `MockStateProofVerifier` (two `SLOAD` lookups: `SIGNER_STORAGE` + ERC-1967 implementation slot). Real MPT/Verkle proof bytes and finality verification are excluded.
+1. **The `frameTxId` was wrong.** It hashed the whole transaction with the proof bytes inline. EIP-8141 at `7dbd3287` defines `tx_hash = keccak(0x06 || rlp([sig_hash, keccak(concat(keccak(proof_i)))]))`. The new `Eip8141Hash` reads any frame transaction generically. It matches all five official vectors exactly (signature hash, proof digests, witness hash and transaction hash), and it reproduces the fixture's own transaction. A's proof verifies over `sig_hash` and not over `tx_hash`. *Demonstrated.*
+2. **Fresh calldata was undercounted.** It counted the inner import call: 6,436 and 3,044 bytes. The proxy actually receives the `recoverVia` wrapper: 6,564 and 3,172 bytes. Measurements now take `outer.length`.
+3. **The detached "execution proof" was circular.** The mock registered detached digests as executed. The new mock records only digests that the source account itself verified, together with the state observed before and after. A detached digest is never registered.
+4. **A was not actually unavailable.**
+   - The detached A→B approval was signed after the Frames transaction was submitted.
+   - Destination setup was signed with A during recovery.
+   - Now every detached approval is signed before its source operation. A is deleted after step 2. Every check that uses A runs from a snapshot that is reverted afterwards.
+5. **The forced-nonce test mutated its own history.** The slice helper aliased memory, so writing `priorUpdateNonce` also changed the shared history. Copies are now deep. Every case starts from an independent snapshot and checks that the evidence encoding is unchanged.
+6. **The relaxed control never ordered anything.** It left `portableSeq` at 1. That is now asserted, and the control is labeled diagnostic.
+7. **The caller chose the security policy.**
+   - `importOriginalHistory` and `importPortableUpdates` took `requireExecutionProof`, the verifier address, the nonce policy and the local transports as call arguments.
+   - `recoverVia(address module, bytes)` delegatecalled any module the caller named.
+   - Any caller could therefore skip evidence, or run arbitrary code in a fresh account.
+   - The policy, home account, verifiers, checkpoint and sequencing unit are now immutables of the module that the destination installs. `recoverVia` takes no module address.
+8. **"Recovery" by the follower happened at a different address.** It never controlled the original funds. It is now a separate authority-sync control (see section 3).
+9. **The etched prototype hid that A stays live.** It replaced the Bootloader without `executeWithSignature`, which hid that A remains live on a fresh destination. The new simulation keeps the canonical Bootloader functions (see section 5).
 
-| Path | Dest. state | Extra approvals at signing time | Calldata bytes (excl. proof bytes) | Proxy `SSTORE` ops (unique slots) | Prototype gas (excl. real proof verification) | Leaked key A can front-run? | Survives source-only transport change? |
-| --- | --- | --- | ---: | ---: | ---: | --- | --- |
-| **1. Original signed history (unmodified)** | Fresh / Partial V1 | 0 | — (rejected) | — | — | N/A (rejected: missing cross-chain scope) | No |
-| **1. Original signed history (explicit opt-in)** | Fresh | **0** (opt-in packed in `initData` / `verifyFrame` / nonce key) | 6,436 | 17 (14) | 550,881 | Sig-only: **Yes**; Exec-proof: **No** | **No** |
-| **1. Original signed history (explicit opt-in)** | Partial V1 | **0** | 4,644 | 6 (5) | 250,824 | Sig-only: **Yes**; Exec-proof: **No** | **No** |
-| **2. Portable update digest** | Fresh | **3** portable sigs (+1 portable key proof for B) across 3 steps | 3,044 | 20 (15) | 441,557 | Sig-only: **Yes**; Exec-proof: **No** | **Yes** |
-| **2. Portable update digest** | Partial V1 | **2** portable sigs (+1 portable key proof for B) for Steps 2–3 | 2,340 | 8 (6) | 149,244 | Sig-only: **Yes**; Exec-proof: **No** | **Yes** |
-| **3. Home-chain state proof (zero-auth follower)** | Fresh follower | **0** extra sigs | 868 | 16 (15) | 427,531 | **No** (A never has authority) | **Yes** |
-| **3. Home-chain state proof (pre-installed module)** | Partial V1 | **0** extra sigs | 868 | 7 (6) | 131,283 | **No** (once synced; requires pre-installed module) | **Yes** |
+## Source history
 
-### Approach-by-Approach Findings
+There is one history on chain 1, plus a baseline that omits the transport change. Every destination case starts from its own snapshot. *Demonstrated* on real contracts, with EIP-8141 modeled as described above.
 
-1. **Approach 1 — Original Signed History (`PortableHistoryAndApproach1Test`):**
-   - **Four separated stages:** (1) decode only designated account changes (`setSigners`, `migrate`, `updateSigners`, `updateImplementation`; reject `installTransport`/`execute`), (2) recompute actual source digest (`Execute`, EIP-8141 `sig_hash`, EntryPoint v0.9 `userOpHash` + `validationUpdateHash`) and verify signatures + incoming key proofs, (3) establish cross-chain permission, (4) verify finalized source execution.
-   - **Unmodified payloads fail Stage 3 (`MissingCrossChainScope`).**
-   - **Explicit opt-in can avoid a second approval (0 extra sigs)** by embedding `OPT_IN_MAGIC || chainScope` in trailing bytes of `activate` (`initData`) and `verifyFrame`, and in the 192-bit EntryPoint `nonce` key. However, this is fragile ABI/nonce smuggling that wallets cannot cleanly display, doubles calldata (`6,436` vs `3,044` bytes fresh), adds ~100k+ gas for on-chain RLP + EntryPoint hashing, couples every account to every EntryPoint/Frames revision, and **still breaks under local transport divergence**.
+1. ERC-4337 first use installs V1 with `[A]` and the ERC-4337 and Frames transports.
+2. Divergent run only: a source-only `installTransport(delegation)`. The source `updateNonce` becomes 2; the portable state is unchanged.
+3. Frames transaction: A rotates to `[B]` with B's possession proof. A is then discarded.
+4. A UserOp from B migrates V1 → V2 inside validation (`BL01`) and pays 0.1 ETH once. The logs show `ImplementationUpdated` before the payment, and the EntryPoint nonce for the opt-in key is consumed.
 
-2. **Approach 2 — Portable Update Digest (`PortableDigestApproach2Test`):**
-   - Uses a chain-independent EIP-712 domain (`BootloaderPortable`, `verifyingContract = proxy`) over `PortableUpdate(account, priorState, portableSeq, chainScope, sourceChainId, changesHash)` plus chain-independent `PortableAcceptKey` proofs.
-   - Supports explicit chain allowlists (`chainAllowlistScope`) or `ANY_CHAIN_SCOPE`, atomic `[SET_SIGNERS, SET_IMPLEMENTATION]` updates, partial V1 checkpointing, and is **~2x smaller in calldata** and **~100k gas cheaper** than Approach 1.
-   - **Extra approvals:** Layered alongside unchanged transports, each portable update adds 1 approval per current signer (+1 portable possession proof per new signer). Non-portable local updates require 0 extra approvals. If the bootloader and `AccountUpdates` adopt the portable digest directly for authority changes, no duplicate approval is needed on source.
-   - **Comparison with ERC-8403 detached changes:** Like ERC-8403 detached lifecycle operations, `PortableUpdate` is self-contained with its own witness and replay protection so any relayer can submit it without live transport coupling, and remains opt-in per update. Unlike ERC-8403's single committed authority tree root, it atomically updates both the ordered ERC-7913 signer array and the ERC-1967 implementation while keeping local transports separate. Crucially, as ERC-8403 notes, signature-only detached changes cannot stop a leaked initial key from racing on an undeployed chain—finalized execution proofs (or Approach 3) are required for that guarantee.
+Final source state: V2, `[B]`, `updateNonce` 3 (baseline) or 4 (divergent), one payment.
 
-3. **Approach 3 — Home-Chain State Proof (`HomeChainProofApproach3Test`):**
-   - A `ZeroAuthorityFollower` starts with `signers.length == 0` so key A never holds authority on the fresh chain. `syncFromHome` enforces trusted `(homeChainId, homeAccount)`, `finalized == true`, strictly increasing `blockNumber > lastSyncedBlock`, and timestamp freshness (`<= MAX_HOME_PROOF_AGE`).
-   - **Fit with nonempty initial signer requirement:** Unchanged `BootloaderFactory.create([])` reverts with `SignerLib.NoSigners()`. Using a dead `NoAuthorityVerifier` sentinel passes factory checks and denies A authority, but permanently bricks `Bootloader.executeWithSignature`. Thus a true zero-authority follower on a fresh chain requires a follower-capable factory/bootloader bootstrap (or dedicated follower proxy).
-   - **Existing V1 adoption:** An existing V1 account can adopt home-chain sync *only* if a sync module was installed and configured before A was retired; otherwise `syncFromHome` reverts (`SelectorUnavailable`), and history import is required first.
-   - **Proof of B alone does not establish V2:** Tested explicitly—proving only `SIGNER_STORAGE` updates `signers` to `[B]` while leaving the implementation unchanged. Reaching `V2` requires a **separate finalized proof of the ERC-1967 implementation slot** at the same block, plus destination-local codehash/compatibility resolution (`checkSigners`, `IAccountSigner`) and destination-local transport setup.
+Signing actions, counted by the fixture (`testSourceHistoryAndSigningActions`):
 
----
+| | Count |
+| --- | ---: |
+| Source operations: A's install approval, A's UserOp, B's possession proof, A's Frames proof, B's UserOp | 5 |
+| Source-only transport change (divergent run) | +1 (local; not portable) |
+| Detached approvals: A for step 1, A for step 2, B's portable possession proof, B for step 3 | +4 |
+| Prospective ordered tag | +0 (same 5 operations, different signed bytes) |
+| Home-state sync | +0 |
 
-## 3. Sequencing Decision: Is a Portable Sequence Needed?
+## 1. Comparison on one history
 
-**Yes.** Tested in `PortableSequencingDecisionTest` by inserting a source-only `installTransport(_delegation())` between Step 1 and Step 2:
+`OriginalHistoryComparisonTest`. Destinations are a fresh account at the original address or an existing V1 with `[A]` at `updateNonce` 1.
 
-| Point in history | Source `updateNonce` | Dest `updateNonce` | Source `portableSeq` | Dest `portableSeq` | `authorityHash` matches? | `portableState` matches? |
-| --- | ---: | ---: | ---: | ---: | --- | --- |
-| After Step 1 (`V1`, `[A]`) | 1 | 1 | 1 | 1 | Yes | Yes |
-| After Step 1.5 (source-only transport install) | **2** | **1** | **1** | **1** | **No** (`H(V1,2,[A]) != H(V1,1,[A])`) | **Yes** (`H(V1,1,[A])`) |
-| After Step 2 (`V1`, `[B]`) | 3 | 2 | 2 | 2 | No | **Yes** (`H(V1,2,[B])`) |
-| After Step 3 (`V2`, `[B]`) | 4 | 3 | 3 | 3 | No | **Yes** (`H(V2,3,[B])`) |
+| Case | Result | Label |
+| --- | --- | --- |
+| Original payload, no consent bytes | `MissingCrossChainScope` (existing and fresh). The unchanged Bootloader also rejects the source install approval (`InvalidSignature`), because its digest binds chain 1. | Demonstrated |
+| Strict equality of local nonces | `SequenceMismatch` on the divergent history: the source signed `priorUpdateNonce` 2 and the destination is at 1. Recovers on the baseline. | Simulated (evidence) |
+| Relaxed equality (**diagnostic control**) | V2 and `[B]` recovered. Destination `updateNonce` 3, source 4, `portableSeq` **1**. Nothing orders the import. | Simulated |
+| Malformed context: `priorUpdateNonce` overwritten with the destination nonce | `StateMismatch`: the recomputed digest no longer matches what the source verified. Separate test. | Demonstrated |
+| **Opt-in originals + independent portable sequence + finalized transition evidence** | Recovers on existing and fresh destinations, on both the divergent and the baseline histories. Digests are recomputed from the exact source context. Continuity is checked against the prior portable state and the sequence. `portableSeq` 3, destination `updateNonce` 3, source 4. | Simulated (evidence + index attestation; Bootloader change on fresh) |
+| Today's opt-in tag after a return to a previous signer list (A→B→A, then replay A→B) | Replay **succeeds** under signatures-only and relaxed evidence. Blocked by the index attestation (`SequenceMismatch`) and by strict local equality (`SequenceMismatch`, only because the local nonce moved). | Simulated |
+| **Prospective ordered tag** (`orderedScope(scope, priorPortableState)`) | Recovers on existing and fresh destinations without an index attestation. Rejects today's tag, rejects ordered tags under the indexed policy, and blocks the same replay (`MissingCrossChainScope`). | Simulated (evidence) |
+| Chain allowlist `[1, 8453]` | Recovers on 8453 (original and detached). `MissingCrossChainScope` on chain 10. | Simulated |
+| Tampered digest / non-designated change | `DigestMismatch` / `NonDesignatedUpdate` | Demonstrated |
 
-Four test-backed conclusions:
-1. **Existing `updateNonce` alone fails** (`SequenceMismatch`) as soon as source and destination perform different local transport changes.
-2. **A matching `portableSeq` alone does NOT suffice when the original digest binds local state:** even with `portableSeq == 1` on both chains, Approach 1's Frames digest bound `authorityHash(V1, localNonce=2, [A])`, which fails against destination's `localNonce = 1` (`StateMismatch`).
-3. **Prior-state commitment alone (`H(impl, signers)` with no sequence) is unsafe:** tested with a return to a prior signer list (`A -> B -> A`). Without a sequence number, replaying the old `A -> B` update succeeds and hijacks signers back to `[B]`. With `portableSeq`, replay reverts (`SequenceMismatch`).
-4. **Atomic rotation + migration (`[SET_SIGNERS([B]), SET_IMPLEMENTATION(V2)]`):** cleanly consumes `+1` `portableSeq` per atomic portable update while advancing `AccountModular`'s `updateNonce` by `+2` (one per sub-change).
+Today's payload binds the chain scope and nothing else, so ordering has to come from outside the signatures. The smallest change that moves it into the signatures is the ordered tag, tested separately above.
 
----
+## 2. Detached approvals and execution evidence
 
-## 4. Adversarial & Edge-Case Outcomes
+`DetachedEvidenceTest`.
 
-All cases are covered in `PortableAdversarialAndEdgeCasesTest` and `HomeChainProofApproach3Test`:
+**What is signed.**
 
-| Case | Approach 1 / 2 (Sig-only) | Approach 1 / 2 (Exec-proof) | Approach 3 (Home proof) | Notes / unsupported outcomes |
-| --- | --- | --- | --- | --- |
-| **Duplicate update** | Reverts | Reverts | Reverts (`StaleBlockNumber`) | Blocked by nonce/sequence/block monotonicity |
-| **Skipped update** | Reverts (`StateMismatch` / `SequenceMismatch`) | Reverts | N/A (state sync jumps directly to latest finalized state) | History import must apply steps in order |
-| **Conflicting `A -> C` from leaked key A** | **Unsupported: attacker wins first-import race** | Reverts (`MissingExecutionProof`) | Reverts (`InvalidStateProof`); A has zero authority on follower | Recorded explicitly; signature-only cannot prevent leaked-A front-running |
-| **Signed but unsubmitted update** | **Applies** (recorded tradeoff) | Reverts (`MissingExecutionProof`) | Not in finalized home state | Signature-only cannot distinguish unsubmitted intents |
-| **Reverted migration on source** | **Applies if target V2 is locally valid** (source-only revert invisible) | Reverts (`MissingExecutionProof`) | Not in finalized home state | Execution/state proof required to reflect source revert |
-| **Committed validation update + app revert** | Succeeds | **Succeeds** (`impl == V2`, 0 source/dest payments) | **Succeeds** (`impl == V2`, 0 source/dest payments) | Update committed in `validateUserOp`; app failure does not undo it |
-| **Stale / untrusted / unfinalized home state** | N/A | N/A | Reverts (`UntrustedHome`, `UnfinalizedProof`, `StaleProofTimestamp`, `StaleBlockNumber`) | Strictly enforced in `syncFromHome` |
+- **Original path:** the digest that the source account itself verified:
+  - the Bootloader `Execute` digest for the install
+  - EIP-8141 `sig_hash` for the Frames rotation
+  - the EntryPoint v0.9 `userOpHash` and `validationUpdateHash` for `BL01`
 
----
+  The opt-in tag `PORT || scope` is inside those bytes: as a suffix on `activate` initData, as a suffix on `verifyFrame` calldata, or in the EntryPoint nonce key.
+- **Detached path:** `PortableUpdate(account, H(impl, seq, signers), seq, chainScope, sourceChainId, changesHash)` under a chain-independent EIP-712 domain, plus `PortableAcceptKey` from each incoming signer.
 
-## 5. Recommendations & Smallest Production Change
+**What is observed (simulated).** The publisher records an operation after the fixture has checked that it committed on chain 1. The record is keyed by the digest the source verified and holds the source state before and after: implementation, `updateNonce` and signer list. Rotation and migration are derived from those two states. Detached digests are never recorded, and the importer cannot write to the mock.
 
-Ignoring backward compatibility:
+**What is trusted in addition, labeled.**
 
-- **Default for a fresh chain:** **Approach 3 (zero-authority Home-Chain Follower)** wherever a finalized state-proof / bridge verifier exists—it is the only design that removes the compromised-initial-key threat completely, skips intermediate history, and keeps calldata minimal (excluding proof bytes). Fall back to **Approach 2 (Portable Update Digest + finalized execution proof)** on chains without state proofs.
-- **Default for an existing `V1` account with `A`:** **Approach 2 (Portable Update Digest, execution-proven by default with explicit opt-in signature-only fallback)**. It resumes cleanly from the matching checkpoint, survives local transport divergence, supports atomic rotation+migration, blocks return-to-prior-signer replay, and requires zero on-chain EntryPoint/Frames hashing.
-- **Smallest production change needed:**
-  1. **Split portable vs. local nonces in `KeyConfig` / `AccountModular`:** keep `KeyConfig.Layout.updateNonce` exclusively for portable authority changes (`setSigners`/`updateSigners` and `migrate`/`updateImplementation`), and move `installTransport`/`removeTransport` to a local `transportNonce` inside `TRANSPORTS_SLOT`. Now `updateNonce` *is* the portable sequence with zero extra shared storage slots, and `authorityHash` for portable updates never diverges across chains due to local transports.
-  2. **Add one transport-independent `importPortableUpdate` path in `AccountAuth`** (shared by `Bootloader` and `AccountModular`) verifying `PortableUpdate(account, priorPortableState, portableNonce, chainScope, changes)` + optional finalized execution proof, resolving implementations locally via `checkSigners` and invoking local `activate(expectedSignerHash, localTransports)` when unactivated.
-  3. **Add a follower bootstrap mode to `BootloaderFactory` / `Bootloader`** (allowing empty initial signers when bound to immutable `(homeChainId, homeAccount, stateProofVerifier)`) with `syncFromHome(signerProof, implProof, localTransports)` verifying both `SIGNER_STORAGE` and the ERC-1967 implementation slot.
+- **Index attestation:** the publisher numbers each portable batch and change on the source account. The mock enforces three things: records chain (each prior configuration equals the last result), nonce gaps contain no portable change, and genesis is `updateNonce` 0. Completeness of the stream is the publisher's word, not a proof.
+- **Home state:** a finalized snapshot of the signer storage (list and `updateNonce`), the ERC-1967 slot and the implementation code hash at one height, plus that chain's latest finalized height.
 
----
+**Detached import.** The unsigned `originalDigest` hint only selects a record. The observed transition must equal the signed changes: prior configuration, rotation and migration flags, and resulting configuration. The record's ordinal must also equal the portable sequence.
 
-## 6. Verification Commands & Results
+| Case | Indexed evidence | Signatures only | Label |
+| --- | --- | --- | --- |
+| Detached digest used as its own hint | `MissingExecutionProof` (nothing is recorded under it) | n/a | Simulated |
+| A different committed record as the hint | `StateMismatch` | n/a | Simulated |
+| Correct hint, fresh and existing | Recovers. `portableSeq` 3, `updateNonce` 3. Local transports only (`TransportFrames` not installed). | n/a | Simulated |
+| Signed but unsubmitted A→C (detached and Frames) | `MissingExecutionProof` for both | **Applies** | Simulated |
+| Migration whose initializer reverts (AA23, never included) | `MissingExecutionProof` for both | **Applies** | Simulated |
+| Update committed in validation, application reverted | Recovers with 0 payments on both chains: original, detached and home sync | n/a | Simulated |
 
-- `forge test --match-path test/PortableAccountUpdates.t.sol -vv` — **19 passed, 0 failed, 0 skipped**.
-- `forge test -vv` — **178 passed, 0 failed, 0 skipped** across 33 test suites (159 existing + 19 new).
-- `forge fmt --check` — passed (exit 0).
-- `./script/check-boundaries.sh` — passed (production contracts and ABIs unchanged).
+## 3. Recovery at the original address
 
-### Limitations
+`AddressAndHomeSyncTest` and `_assertRecovered`.
 
-- Finalized execution proofs (`MockExecutionProofVerifier`) and finalized home-chain storage proofs (`MockStateProofVerifier`) are mocked; real L1/L2 MPT/Verkle + light-client/bridge verification gas and proof calldata are excluded.
-- Fresh-chain tests for Approaches 1 & 2 etch a test-only `BootloaderRecoveryProto` at `address(core)` solely to expose a recovery delegatecall entry point without modifying `src/Bootloader.sol` or altering CREATE2 addresses.
-- Tests exercise single-signer ECDSA histories (`Secp256k1Verifier`); post-quantum (`SphincsVerifier`) signature sizes would proportionally increase Approach 1 and Approach 2 calldata while leaving Approach 3 unchanged.
+Every supported recovery checks:
+
+- the ordered signers `[B]`
+- the ERC-1967 implementation V2
+- that A's signed update fails (`InvalidSignature`) and A's UserOp fails (`AA24`), in a snapshot
+- one source payment on the success path, and zero destination payments
+- a fresh destination UserOp from B that spends 1 ETH
+
+At the original address, the test also checks that the proxy address equals the source proxy and that it held the pre-funded 5 ETH before deployment.
+
+| Case | Result | Label |
+| --- | --- | --- |
+| Fresh destination: the canonical factory deploys `[A]` at the pre-funded address, then imports original or detached history, or syncs home state, through the simulated Bootloader entry | Same proxy, V2, `[B]`, original funds spent by B | Simulated (Bootloader change, evidence) |
+| Zero-authority follower at the original address | **Unsupported.** The address commits to `[A]`. `create([])` and `getAddress([])` revert with `NoSigners`. A sentinel signer gives a different address and permanently blocks the Bootloader. | Demonstrated |
+| Follower (separate-address authority-sync control) | Two successive syncs (`[B]`, then V2). The original address keeps 5 ETH and no code. | Simulated (state proof) |
+| Existing V1 with a module preconfigured while A was live | Two successive home syncs (`[B]` at block 2, V2 at block 3). Sync is repeatable, not one-time. | Simulated |
+| Existing V1 without a module | `SelectorUnavailable`. Installing one after A is retired would need A. | Demonstrated |
+| Signer-only evidence | Moves the signers and leaves V1. A later proof that covers the implementation reaches V2. On the follower, signers alone leave no usable implementation. | Simulated |
+| Stale, untrusted, unfinalized or superseded home state; tampered signers; expired timestamp | `StaleBlockNumber`, `UntrustedHome`, `UnfinalizedProof`, `InvalidStateProof`, `StaleProofTimestamp` | Simulated |
+
+## 4. Sequencing unit
+
+`PortableSequencingTest`. The step-2 Frames transaction carries rotation and migration atomically, so the source has `updateNonce` 3.
+
+| Counting | `portableSeq` after the batch | Next update B→C must sign | Wrong value |
+| --- | ---: | ---: | --- |
+| Per batch | 2 | 2 | 3 → `SequenceMismatch` |
+| Per change | 3 | 3 | 2 → `SequenceMismatch` |
+
+Per-change counting equals `updateNonce` only if no local change intervenes. With the source-only transport change, the source `updateNonce` is 4 while the per-change portable count is 3. So `updateNonce` cannot be reused as the portable sequence unless transport installs stop incrementing it. If they do stop, per-change counting matches the counter that `AccountUpdates` already keeps.
+
+A return to a previous signer list (A→B→A) replays the old A→B when approvals commit only to the prior configuration. A sequence blocks the replay.
+
+## 5. Duplicates, conflicts and a leaked A
+
+`PortableAdversarialTest`.
+
+| Case | Result | Label |
+| --- | --- | --- |
+| Skipped update, duplicate update, mixing original and detached for the same step | `StateMismatch` / `SequenceMismatch`. Original and detached share one sequence and one evidence index. | Simulated |
+| A destination that changed its own portable state while A was live | `StateMismatch` for both import forms | Simulated |
+| Leaked A forges A→C, signatures only | Applies A→C. The real history then fails (`SequenceMismatch`). | Demonstrated |
+| Leaked A forges A→C, indexed evidence | `MissingExecutionProof`. With a real record as the hint: `StateMismatch`. The real history then recovers. | Simulated |
+| Leaked A against the follower | Fake signers fail with `InvalidStateProof`. A never has authority there. | Simulated |
+| **Leaked A on a fresh destination** (indexed or home policy) | A calls `executeWithSignature` on the unchanged Bootloader: rotate to C, migrate to V1 without a recovery route. Recovery then has no entry point (`SelectorUnavailable`), and C spends the original funds. | **Unsupported** (demonstrated that it fails) |
+| **Leaked A on an existing destination** | A rotates locally, and the import fails with `StateMismatch`. A home sync overrides the rotation, but A can first remove the module (`SelectorUnavailable`). | **Unsupported** (demonstrated that it fails) |
+
+Untested: post-quantum signer sizes, multi-signer thresholds, real receipt and storage proofs, and more than one portable change per source block.
+
+## 6. Measurements
+
+`PortableMeasurementTest`, divergent history. "Bytes" are exactly what the proxy receives; fresh imports include the `recoverVia` wrapper. Calldata gas uses EIP-2028 (16 per nonzero byte, 4 per zero byte).
+
+- "Mock lookup" is the gas of the mock's storage reads. It is **not** an estimate of real proof verification.
+- **Real proof cost is unknown and not measured.** That covers receipt or storage inclusion proofs, consensus or bridge verification, and their calldata.
+
+| Path | Destination | Bytes | Calldata gas | Execution gas | Mock lookup | Excl. mock | Proxy SSTOREs (unique slots) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 opt-in originals, indexed | fresh | 6,084 | 41,880 | 743,938 | 46,713 | 697,225 | 26 (21) |
+| A1 opt-in originals, indexed | existing V1 | 4,196 | 28,964 | 295,899 | 31,977 | 263,922 | 8 (6) |
+| A1 ordered tag (prospective) | fresh | 6,084 | 41,880 | 742,238 | 46,714 | 695,524 | 26 (21) |
+| A1 ordered tag (prospective) | existing V1 | 4,196 | 28,940 | 296,411 | 31,978 | 264,433 | 8 (6) |
+| A2 detached, indexed | fresh | 2,692 | 19,828 | 605,654 | 46,556 | 559,098 | 26 (21) |
+| A2 detached, indexed | existing V1 | 1,892 | 13,976 | 187,167 | 31,862 | 155,305 | 8 (6) |
+| A3 home sync, signers only | existing V1 | 516 | 3,036 | 102,036 | 15,052 | 86,984 | 5 (5) |
+| A3 home sync, signers + implementation | existing V1 | 516 | 3,672 | 121,135 | 15,052 | 106,083 | 7 (6) |
+| A3 home sync, signers + implementation | fresh, original address | 612 | 4,128 | 461,937 | 15,052 | 446,885 | 21 (20) |
+| A3 follower (control, separate address) | separate | 516 | 3,672 | 520,083 | 15,052 | 505,031 | 21 (20) |
+
+Deployment, measured separately:
+
+| Deployment | Gas |
+| --- | ---: |
+| Fresh proxy through the canonical factory | 186,773 |
+| Follower logic and proxy | 558,060 |
+| Prototype recovery module | 4,896,644 |
+
+The recovery module is deployed **per account per chain**, because it fixes the home account as an immutable.
+
+The reviewed fixture's figures (6,564 and 3,172 bytes on fresh destinations) are not directly comparable. They came from the baseline history, and from an import ABI that carried policy flags, a verifier address and transports in calldata.
+
+## 7. Recommendations
+
+**Fresh accounts (not yet deployed on the destination):**
+
+- **Default: home-state sync at the original address.**
+  - It needs a Bootloader recovery entry fixed to one module. That entry is simulated here.
+  - It needs evidence covering both signers and implementation.
+  - It costs 0 extra signing actions and has the smallest calldata.
+  - It skips intermediate history.
+- **Fallback where no finalized state proof exists: detached updates** with finalized transition evidence and a per-change portable sequence.
+- **Both apply only to a planned rotation.** If A may have leaked, neither protects the original address. Address derivation commits to `[A]`, and the unchanged Bootloader gives A authority until recovery lands.
+- A follower at a separate address protects new funds but not the original ones.
+
+**Existing accounts:**
+
+- **Default: install the sync module while A is still trusted** (for example at activation). Then sync home state, repeatably, with signers and implementation proven together.
+- **Without a module, nothing can be adopted after A is retired.**
+- **Fallback where no finalized state proof exists: detached updates** with transition evidence and a per-change portable sequence.
+- **Reuse opt-in originals only where the wallet already signed opt-in bytes.**
+  - They need 0 extra signing actions, but about 2.2 times the calldata, plus EntryPoint and Frames hashing on chain.
+  - They need an index attestation until the ordered tag is adopted.
+
+**Smallest production changes these results point to (not made here):**
+
+1. A Bootloader recovery entry with an immutable module and a fixed selector set.
+2. A separate counter for local transport changes, so that `updateNonce` counts only portable changes. Reusing it as the portable sequence requires this.
+3. If original-signature reuse is pursued: the ordered opt-in tag.
+
+## Verification
+
+- `forge test --match-path test/PortableAccountUpdates.t.sol -vv`: **32 passed**, 0 failed (reviewed: 19, plus 5 controls run separately).
+- `forge test -vv`: **191 passed**, 0 failed, across 35 suites (159 existing + 32 portable; reviewed: 178).
+- `forge fmt --check`: passed.
+- `./script/check-boundaries.sh`: passed.
