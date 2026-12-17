@@ -93,7 +93,7 @@ contract UpdateExecutionTest is AccountSetup {
         calls[1] = Call(owner, 2, hex"1234");
         bytes32 digest = account.signedUpdateHash(owner, changes, calls, DEADLINE);
         // Generated independently by ethers TypedDataEncoder in script/deployment-vectors.cjs.
-        assertEq(digest, 0x61de2456f5f92fa58468563f3889317f365c5bc5e3a7b0ad0b0b8a9dad4f5123);
+        assertEq(digest, 0x0c9e55d7f0f25ce7847093b9a5a63ce5d46d5b8b319d5d273a39c916db01fb93);
         bytes memory op = abi.encode(owner, changes, abi.encodePacked(DEADLINE, _sig(OWNER_KEY, digest)));
         bytes memory data = abi.encode(calls, op);
         (calls[0], calls[1]) = (calls[1], calls[0]);

@@ -211,7 +211,7 @@ contract Transport7710Test is FrameSetup, DelegationSetup {
         routes[1] = TransportConfigs.erc1271(module1271);
         bytes memory init = abi.encodeCall(AccountModular.activate, (keccak256(abi.encode(_list(signer))), routes));
         bytes memory approval = _sig(OTHER_KEY, _installationHash(address(this), signer, implementation, init));
-        return issuer.createAccount(_list(signer), 0, _migration(implementation, init), approval);
+        return issuer.createAndMigrateWithSig(_list(signer), 0, _migration(implementation, init), approval);
     }
 
     function testFramesRedeemsAnotherAccountsExactBatchThroughSingleton() public {

@@ -25,7 +25,8 @@ contract SharedAuthorityTest is AccountSetup {
         calls[1] = abi.encodeCall(Bootloader.migrate, (implementation, setup));
         bytes memory approval = _sig(OTHER_KEY, _bootHash(proxy, address(adapter4337), initial, 0, calls));
         bytes memory initCode = abi.encodePacked(
-            address(adapter4337), abi.encodeCall(FactoryAdapter.createAccount, (_list(initial), 0, calls, approval))
+            address(adapter4337),
+            abi.encodeCall(FactoryAdapter.createAndMigrateWithSig, (_list(initial), 0, calls, approval))
         );
         PackedUserOperation memory op = _op(proxy, initCode, _mark());
         state = keccak256(abi.encode(implementation, uint256(2), _list(next)));

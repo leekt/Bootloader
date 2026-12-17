@@ -312,7 +312,7 @@ contract ModularValidationTest is ModularSetup {
         Signer memory initial = _ecdsa(other);
         bytes memory init = abi.encodeCall(AccountModular.activate, (keccak256(abi.encode(_list(initial))), configs));
         bytes memory sig = _sig(OTHER_KEY, _installationHash(address(this), initial, implementation, init));
-        address second = issuer.createAccount(_list(initial), 0, _migration(implementation, init), sig);
+        address second = issuer.createAndMigrateWithSig(_list(initial), 0, _migration(implementation, init), sig);
         AccountModular otherAccount = AccountModular(payable(second));
         assertNotEq(proxy, second);
         _manage(_remove(module4337));
@@ -470,13 +470,13 @@ contract ModularIntegrationTest is ModularSetup, DelegationSetup {
         bytes memory forged = _setup(configs);
         Signer memory initial = _ecdsa(owner);
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, _migration(implementation, forged), sig);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(implementation, forged), sig);
         assertEq(proxy.code.length, 0);
         configs[1] = configs[0];
         bytes memory duplicate = _setup(configs);
         sig = _approval(address(this), implementation, duplicate);
         vm.expectRevert(AccountModular.InvalidTransport.selector);
-        issuer.createAccount(_list(initial), 0, _migration(implementation, duplicate), sig);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(implementation, duplicate), sig);
         assertEq(proxy.code.length, 0);
         configs[1] = _frames();
         _installInitial(configs);
@@ -513,7 +513,7 @@ contract ModularIntegrationTest is ModularSetup, DelegationSetup {
         for (uint256 i; i < modules.length; ++i) {
             bytes memory approval = _approval(address(this), modules[i], setup);
             vm.expectRevert();
-            issuer.createAccount(_list(initial), 0, _migration(modules[i], setup), approval);
+            issuer.createAndMigrateWithSig(_list(initial), 0, _migration(modules[i], setup), approval);
             assertEq(proxy.code.length, 0);
         }
         _direct();

@@ -3,6 +3,7 @@ pragma solidity ^0.8.28;
 
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
+import {LowLevelCall} from "@openzeppelin/contracts/utils/LowLevelCall.sol";
 import {KEY_PROOF_TYPEHASH, SIGNER_STORAGE} from "../Constants.sol";
 import {KeyConfig} from "./KeyConfig.sol";
 import {Signer, SignerLib} from "./Signer.sol";
@@ -24,8 +25,12 @@ abstract contract AccountAuth is KeyConfig {
         return SIGNER_STORAGE;
     }
 
+    function _implementation() internal view virtual returns (address) {
+        return ERC1967Utils.getImplementation();
+    }
+
     function _authorityHash(Signer[] memory current) internal view returns (bytes32) {
-        return keccak256(abi.encode(ERC1967Utils.getImplementation(), updateNonce(), current));
+        return keccak256(abi.encode(_implementation(), updateNonce(), current));
     }
 
     function _keyProofAt(bytes32 state, bytes32 nextSigners, uint256 index) internal view returns (bytes32) {
@@ -65,10 +70,27 @@ abstract contract AccountAuth is KeyConfig {
 
     /// @dev Setup sees the new implementation and the proxy as its caller. An initializer
     /// must revert on failure. Its ABI and authorization policy belong to the destination.
-    function _installImplementation(address next, bytes memory initData) internal {
-        require(next != SELF && next != address(this) && next.code.length != 0, InvalidImplementation());
+    function _installImplementation(address next, bytes memory initData) internal returns (uint256 nonce) {
+        require(
+            ERC1967Utils.getImplementation() == SELF && next != SELF && next != address(this), InvalidImplementation()
+        );
+        require(
+            next.code.length != 0 && !(next.code.length == 23 && bytes3(next.code) == 0xef0100), InvalidImplementation()
+        );
+
+        // A paired rotation has already installed the policy the destination must accept.
+        Signer[] memory current = _layout().signers;
+        (bool ok, bytes32 slot,) =
+            LowLevelCall.staticcallReturn64Bytes(next, abi.encodeCall(this.checkSigners, current));
+        require(ok && LowLevelCall.returnDataSize() == 32 && slot == SIGNER_STORAGE, InvalidImplementation());
+
+        nonce = ++_layout().updateNonce;
         ERC1967Utils.upgradeToAndCall(next, "");
         if (initData.length != 0) Address.functionCall(address(this), initData);
-        require(ERC1967Utils.getImplementation() == next, InvalidImplementation());
+        require(
+            ERC1967Utils.getImplementation() == next && updateNonce() == nonce
+                && keccak256(abi.encode(_layout().signers)) == keccak256(abi.encode(current)),
+            InvalidImplementation()
+        );
     }
 }

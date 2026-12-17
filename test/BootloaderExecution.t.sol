@@ -44,7 +44,7 @@ contract BootloaderExecutionTest is AccountSetup {
     function _signerOnly() private {
         bytes[] memory calls = _only(_rotate(owner, 0, OTHER_KEY));
         bytes memory signature = _approve(OWNER_KEY, 0, calls);
-        assertEq(issuer.createAccount(_list(_ecdsa(owner)), 0, calls, signature), proxy);
+        assertEq(issuer.createAndMigrateWithSig(_list(_ecdsa(owner)), 0, calls, signature), proxy);
         _onBootloader(other, 1);
     }
 
@@ -59,7 +59,7 @@ contract BootloaderExecutionTest is AccountSetup {
         bytes memory oldKey = _sig(OWNER_KEY, digest);
 
         vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
-        issuer.createAccount(_list(_ecdsa(owner)), 0, calls, signature);
+        issuer.createAndMigrateWithSig(_list(_ecdsa(owner)), 0, calls, signature);
         vm.expectRevert(Bootloader.Unauthorized.selector);
         boot.execute(OPDATA, _bootData(relay, calls, signature));
         vm.expectRevert(Bootloader.InvalidSignature.selector);
@@ -100,7 +100,7 @@ contract BootloaderExecutionTest is AccountSetup {
         bytes memory spent = _approve(OWNER_KEY, 0, first);
         bytes[] memory migration = _migration(implementation, _activate(_ecdsa(owner)));
         bytes memory stale = _approve(OWNER_KEY, 0, migration);
-        issuer.createAccount(_list(_ecdsa(owner)), 0, first, spent);
+        issuer.createAndMigrateWithSig(_list(_ecdsa(owner)), 0, first, spent);
         bytes[] memory restore = _only(_rotate(other, 1, OWNER_KEY));
         boot.execute(OPDATA, _bootData(address(this), restore, _approve(OTHER_KEY, 1, restore)));
         _onBootloader(owner, 2);
@@ -149,13 +149,13 @@ contract BootloaderExecutionTest is AccountSetup {
         calls[1] = abi.encodeCall(Bootloader.migrate, (implementation, _activate(initial)));
         bytes memory approval = _approve(OWNER_KEY, 0, calls);
         vm.expectRevert(AccountUpdates.InvalidSetup.selector);
-        issuer.createAccount(_list(initial), 0, calls, approval);
+        issuer.createAndMigrateWithSig(_list(initial), 0, calls, approval);
         assertEq(proxy.code.length, 0);
         assertEq(vm.getNonce(proxy), 0);
         assertEq(_target(), address(0));
 
         calls[1] = abi.encodeCall(Bootloader.migrate, (implementation, _activate(_ecdsa(other))));
-        assertEq(issuer.createAccount(_list(initial), 0, calls, _approve(OWNER_KEY, 0, calls)), proxy);
+        assertEq(issuer.createAndMigrateWithSig(_list(initial), 0, calls, _approve(OWNER_KEY, 0, calls)), proxy);
         assertEq(account.updateNonce(), 2);
         assertEq(account.signerHash(), keccak256(abi.encode(_list(_ecdsa(other)))));
     }

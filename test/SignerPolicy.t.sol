@@ -118,14 +118,14 @@ contract SignerPolicyTest is AccountSetup {
         PackedUserOperation memory op = _firstOp();
         Signer[] memory list = _list(_ecdsa(owner));
         issuer.create(list, 0);
-        vm.expectCall(address(adapter4337), abi.encodePacked(adapter4337.createAccount.selector), 0);
+        vm.expectCall(address(adapter4337), abi.encodePacked(adapter4337.createAndMigrateWithSig.selector), 0);
         vm.expectPartialRevert(IEntryPoint.FailedOpWithRevert.selector);
         _handle(op);
         bytes memory init = _setup(_one(_frames()));
         bytes memory approval = _approval(address(adapterFrames), implementation, init);
         vm.prank(FRAME_CALLER);
         vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
-        adapterFrames.createAccount(list, 0, _migration(implementation, init), approval);
+        adapterFrames.createAndMigrateWithSig(list, 0, _migration(implementation, init), approval);
         assertEq(_target(), address(core));
         assertEq(account.updateNonce(), 0);
         assertEq(ep.getNonce(proxy, 0), 0);

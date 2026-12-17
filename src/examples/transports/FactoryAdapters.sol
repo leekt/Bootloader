@@ -17,12 +17,22 @@ abstract contract FactoryAdapter {
         CALLER = caller;
     }
 
-    function createAccount(Signer[] calldata initial, uint256 nonce, bytes[] calldata calls, bytes calldata signature)
+    function createAndMigrateWithSig(
+        Signer[] calldata initial,
+        uint256 nonce,
+        bytes[] calldata updates,
+        bytes calldata signatures
+    ) external returns (address) {
+        require(msg.sender == CALLER, Unauthorized());
+        return factory.createAndMigrateWithSig(initial, nonce, updates, signatures);
+    }
+
+    function createAndMigrateWithClaim(Signer[] calldata initial, uint256 nonce, bytes[] calldata updates)
         external
         returns (address)
     {
         require(msg.sender == CALLER, Unauthorized());
-        return factory.createAccount(initial, nonce, calls, signature);
+        return factory.createAndMigrateWithClaim(initial, nonce, updates);
     }
 }
 

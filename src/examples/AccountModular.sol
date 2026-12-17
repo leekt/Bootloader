@@ -70,7 +70,7 @@ contract AccountModular is AccountUpdates, BatchExecution, IERC7821, ReentrancyG
     }
 
     function implementation() external view returns (address) {
-        return ERC1967Utils.getImplementation();
+        return _implementation();
     }
 
     function supportsExecutionMode(bytes32 mode) public pure returns (bool) {
@@ -114,7 +114,7 @@ contract AccountModular is AccountUpdates, BatchExecution, IERC7821, ReentrancyG
         ++_layout().updateNonce;
     }
 
-    function _install(Transport calldata config) private {
+    function _install(Transport memory config) internal {
         Routes storage routes = _routes();
         address module = config.module;
         ModuleRoutes storage installed = routes.installed[module];
@@ -246,7 +246,7 @@ contract AccountModular is AccountUpdates, BatchExecution, IERC7821, ReentrancyG
     /// @dev The authorization is uint256(deadline) || framed signatures. Every request must update
     /// the account so that the authority hash changes before any application code runs.
     function _executeSigned(bytes calldata executionData) private {
-        require(ERC1967Utils.getImplementation() == SELF, Unauthorized());
+        require(_implementation() == SELF, Unauthorized());
         (Call[] calldata calls, UpdateExecution.OpData calldata op) = UpdateExecution.decode(executionData);
         require(op.route == address(0) || op.route == msg.sender, Unauthorized());
         bytes calldata auth = op.authorization;
@@ -273,7 +273,7 @@ contract AccountModular is AccountUpdates, BatchExecution, IERC7821, ReentrancyG
         require(module != address(0), SelectorUnavailable(msg.sig));
         result = _dispatch(module);
         // A validation-time change must leave an executor for the very same pending operation.
-        if (PENDING_EXECUTION_SLOT.asBytes32().tload() != 0 && ERC1967Utils.getImplementation() == SELF) {
+        if (PENDING_EXECUTION_SLOT.asBytes32().tload() != 0 && _implementation() == SELF) {
             require(routes.executor[msg.sender] == module && routes.selector[msg.sig] == module, InvalidTransport());
         }
     }
@@ -285,7 +285,7 @@ contract AccountModular is AccountUpdates, BatchExecution, IERC7821, ReentrancyG
     }
 
     /// @dev Solidity handles these selectors before fallback. Reject misleading registrations.
-    function _reserved(bytes4 s) private pure returns (bool) {
+    function _reserved(bytes4 s) internal pure virtual returns (bool) {
         return s == 0 || s == this.supportsInterface.selector || s == this.execute.selector
             || s == this.supportsExecutionMode.selector || s == this.activate.selector
             || s == this.initialAuthority.selector || s == this.implementation.selector

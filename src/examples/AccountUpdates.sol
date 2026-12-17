@@ -45,7 +45,7 @@ abstract contract AccountUpdates is AccountAuth, IERC1822Proxiable, IERC165, IAc
 
     receive() external payable {}
 
-    function proxiableUUID() external view returns (bytes32) {
+    function proxiableUUID() external view virtual returns (bytes32) {
         require(address(this) == SELF, Unauthorized());
         return ERC1967Utils.IMPLEMENTATION_SLOT;
     }
@@ -86,14 +86,11 @@ abstract contract AccountUpdates is AccountAuth, IERC1822Proxiable, IERC165, IAc
     function _upgrade(address next, bytes memory initData, bytes calldata raw) private {
         // The external dispatcher or _runUpdates has already checked the selector.
         require(keccak256(raw[4:]) == keccak256(abi.encode(next, initData)), InvalidUpdates());
-        // An account advertising the signer profile must carry the complete ordered list.
-        // Other targets define their own authority through an explicit, signed initializer.
+        // Preserve the installed wallet's additional getter checks and setup requirements.
         bool compatible = ERC165Checker.supportsInterface(next, type(IAccountSigner).interfaceId);
         require(compatible || initData.length >= 4, InvalidImplementation());
         bytes32 expected = compatible ? signerHash() : bytes32(0);
-        uint256 epoch = ++_layout().updateNonce;
-        _installImplementation(next, initData);
-        require(updateNonce() == epoch, InvalidImplementation());
+        uint256 epoch = _installImplementation(next, initData);
         if (compatible) {
             IAccountSigner wallet = IAccountSigner(address(this));
             require(

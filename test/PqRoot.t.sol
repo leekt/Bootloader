@@ -6,24 +6,18 @@ import {Bootloader} from "../src/Bootloader.sol";
 import {Signer} from "../src/auth/Signer.sol";
 import {AccountSetup} from "./helpers/AccountSetup.sol";
 
-contract Taker {
-    function take() external {}
-}
-
 contract PqRootTest is AccountSetup {
     uint256 internal constant CHAIN_B = 8453;
 
     LeanSphincsSigner.Key private root;
     Signer private initial;
     address private sender;
-    address private taker;
 
     function setUp() public override {
         _base();
         root = LeanSphincsSigner.keygen(keccak256("pq root"), 5);
         initial = Signer(sphincsVerifier, abi.encodePacked(root.pkSeed, root.pkRoot));
         sender = issuer.getAddress(_list(initial), 0);
-        taker = address(new Taker());
     }
 
     function _only(bytes memory data) private pure returns (bytes[] memory calls) {
@@ -56,19 +50,19 @@ contract PqRootTest is AccountSetup {
         Signer memory hot = _ecdsa(other);
         bytes[] memory rotation =
             _only(abi.encodeCall(Bootloader.setSigners, (_list(hot), _proofs(_accept(hot, OTHER_KEY)))));
-        issuer.createAccount(_list(initial), 0, rotation, _byRoot(rotation));
+        issuer.createAndMigrateWithSig(_list(initial), 0, rotation, _byRoot(rotation));
         assertEq(abi.encode(Bootloader(sender).signers()), abi.encode(_list(hot)));
         assertEq(Bootloader(sender).updateNonce(), 1);
 
         assertTrue(vm.revertToState(fresh));
         vm.chainId(CHAIN_B);
-        bytes[] memory grab = _migration(taker, abi.encodeCall(Taker.take, ()));
+        bytes[] memory grab = _migration(implementation, _activate(initial));
         bytes memory byHot = _sig(OTHER_KEY, _bootHash(sender, address(this), initial, 0, grab));
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, grab, byHot);
+        issuer.createAndMigrateWithSig(_list(initial), 0, grab, byHot);
         assertEq(sender.code.length, 0);
 
-        issuer.createAccount(_list(initial), 0, grab, _byRoot(grab));
+        issuer.createAndMigrateWithSig(_list(initial), 0, grab, _byRoot(grab));
         assertGt(sender.code.length, 0);
     }
 
@@ -77,7 +71,7 @@ contract PqRootTest is AccountSetup {
         Signer memory hot = _ecdsa(other);
         bytes[] memory rotation =
             _only(abi.encodeCall(Bootloader.setSigners, (_list(hot), _proofs(_accept(hot, OTHER_KEY)))));
-        issuer.createAccount(_list(initial), 0, rotation, _byRoot(rotation));
+        issuer.createAndMigrateWithSig(_list(initial), 0, rotation, _byRoot(rotation));
         assertEq(abi.encode(Bootloader(sender).signers()), abi.encode(_list(hot)));
         assertEq(Bootloader(sender).updateNonce(), 1);
     }

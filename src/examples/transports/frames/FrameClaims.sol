@@ -14,6 +14,9 @@ import {IFrameValidation} from "./IFrameValidation.sol";
 contract FrameClaims is IFrameValidation {
     using Frames for address;
 
+    // Runtime of FrameHelper.yul at the pinned EIP-8141 revision.
+    bytes32 private constant HELPER_HASH = 0x28968a946939bcc943dde0eb44223e26183ba8a58f4ba3ad1aa1d56bf5cb0131;
+
     address public immutable frameHelper;
     address public immutable sphincsProof;
     // Mapping inputs for this transport only. They never select an account signer.
@@ -56,7 +59,18 @@ contract FrameClaims is IFrameValidation {
         require(active.length != 0, InvalidFrame());
         uint256 index = frameHelper.txParam(FrameConstants.CURRENT_FRAME_INDEX);
         _requireFinalSelfCall(index + 1);
-        uint256 digest = frameHelper.txParam(FrameConstants.SIG_HASH);
+        _requireClaims(active, frameHelper.txParam(FrameConstants.SIG_HASH));
+        scope = frameHelper.frameParam(FrameConstants.ALLOWED_SCOPE, index);
+        require(scope != 0, InvalidFrame());
+    }
+
+    /// @notice Read only claims for an explicit account update. Zero is reserved for the transaction hash.
+    function checkClaims(Signer[] calldata active, bytes32 digest) external view {
+        require(digest != 0 && active.length != 0 && frameHelper.codehash == HELPER_HASH, InvalidFrame());
+        _requireClaims(active, uint256(digest));
+    }
+
+    function _requireClaims(Signer[] memory active, uint256 digest) private view {
         bytes32[] memory seen = new bytes32[](active.length);
         for (uint256 i; i < active.length; ++i) {
             (address proof, bytes32 key) = frameClaim(active[i].verifier, active[i].key);
@@ -68,8 +82,6 @@ contract FrameClaims is IFrameValidation {
             seen[i] = claim;
             require(frameHelper.hasClaim(proof, key, digest), MissingClaim(proof, key));
         }
-        scope = frameHelper.frameParam(FrameConstants.ALLOWED_SCOPE, index);
-        require(scope != 0, InvalidFrame());
     }
 
     /// @dev This account permits only a single SENDER self-call after VERIFY.

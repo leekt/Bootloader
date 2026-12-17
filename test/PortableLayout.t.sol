@@ -118,7 +118,7 @@ contract PortableLayoutTest is AccountSetup {
         assertEq(ep.getNonce(proxy, 0), 0);
         assertEq(marker.hits(), 0);
         vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
-        issuer.createAccount(initial, 0, calls, signatures);
+        issuer.createAndMigrateWithSig(initial, 0, calls, signatures);
     }
 
     function testDeploymentOnlyAndSignedFirstUseHaveOneAddress() public {
@@ -132,18 +132,20 @@ contract PortableLayoutTest is AccountSetup {
         assertEq(Bootloader(predicted).updateNonce(), 0);
         assertEq(abi.encode(Bootloader(predicted).signers()), abi.encode(list));
         vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
-        issuer.createAccount(list, 0, new bytes[](0), "");
+        issuer.createAndMigrateWithSig(list, 0, new bytes[](0), "");
+        vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
+        issuer.createAndMigrateWithClaim(list, 0, new bytes[](0));
         assertTrue(vm.revertToState(snap));
         bytes memory init = abi.encodeCall(AccountModular.activate, (keccak256(abi.encode(list)), _one(_aa())));
         bytes[] memory calls = _migration(implementation, init);
         bytes32 digest = _bootHash(predicted, address(this), list, 0, calls);
         bytes memory signed = bytes.concat(_sig(OWNER_KEY, digest), _sig(OTHER_KEY, digest));
-        assertEq(issuer.createAccount(list, 0, calls, signed), predicted);
+        assertEq(issuer.createAndMigrateWithSig(list, 0, calls, signed), predicted);
         assertEq(AccountModular(payable(predicted)).updateNonce(), 1);
         (list[0], list[1]) = (list[1], list[0]);
         assertNotEq(issuer.getAddress(list, 0), predicted);
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(list, 0, calls, signed);
+        issuer.createAndMigrateWithSig(list, 0, calls, signed);
     }
 
     function testLegacySingletonAndNonceSlotsAreNeverImportedOrOverwritten() public {
@@ -214,7 +216,9 @@ contract PortableLayoutTest is AccountSetup {
         vm.expectRevert(reason);
         issuer.create(list, 0);
         vm.expectRevert(reason);
-        issuer.createAccount(list, 0, new bytes[](0), "");
+        issuer.createAndMigrateWithSig(list, 0, new bytes[](0), "");
+        vm.expectRevert(reason);
+        issuer.createAndMigrateWithClaim(list, 0, new bytes[](0));
         vm.expectRevert(reason);
         AccountModular(payable(implementation)).checkSigners(list);
     }

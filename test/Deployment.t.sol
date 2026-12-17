@@ -24,36 +24,34 @@ contract DeploymentTest is AccountSetup {
 
     function testDeterministicDeploymentVectors() public view {
         // Independently computed with ethers for src/examples/vectors.json.
-        assertEq(address(issuer), 0xA1DcE04c611C69365FA93d7eAC3acfe82A1328E8);
-        assertEq(implementation, 0x9AFD1B1e3897790cFd3c83C5E221bdA6957614E7);
-        assertEq(address(adapter4337), 0x25027934A51423aC638a591b46A03B40A9Ae7179);
-        assertEq(address(adapterFrames), 0xC2f66a78C0F12Fdda77ff7C36eFBBF0E473815a8);
-        assertEq(module4337, 0x27aBbf3447f0B74c111dA943C0995Cc252cA1a3A);
+        assertEq(address(issuer), 0xa6E9c41Adab5F66d7EFfE5104596468C2f910429);
+        assertEq(implementation, 0xB41d7dFf0E3D512e59282bc379b4f68c5d5aa1aE);
+        assertEq(address(adapter4337), 0x9B83B7cb67b22af692f66A14402d013d2c9045C0);
+        assertEq(address(adapterFrames), 0x1fbf75a3153bD6A333BEd3aef7eb1DD43D03057b);
+        assertEq(module4337, 0x1A3b3bDf3bb9B459b888eb69F597761D18D87431);
         assertEq(module7710, 0x5766Ca2C9993E739c8D6d54e586125E83B76A76e);
-        assertEq(moduleFrames, 0x8E41a0e3A4038B5b03C57300b6c1BecfF2C57d67);
-        assertEq(address(claims), 0x9c49331b1c3F7A71080dBcbBf054e1010C734A7f);
-        assertEq(address(core), 0x2a98f8e01A3703E4b37df0882811c315FE4372ee);
+        assertEq(moduleFrames, 0xE4766E21Cfb373954e76f067ad78A065358A5741);
+        assertEq(address(claims), 0x2Ba43bB562105958f395690F3E592ceeeBeC8a6D);
+        assertEq(address(core), 0xE08E5AE04dBce62E444340309f97F66D106A8EC9);
         assertEq(address(ecdsaVerifier), 0x2d2ABc8a36110D6fF80C1574143A31350F831e73);
         assertEq(address(sphincsVerifier), 0xc926c2a8ca99dC037e3664e25018b3E6fe7c5A13);
-        assertEq(proxy, 0x2d0bC8F59a68c08da3420CC3cD20ca4D19810071);
+        assertEq(proxy, 0xf094f5a9D1AB7163bDf65B1735ffB0aF1596d38D);
         Signer memory pq =
             Signer(sphincsVerifier, hex"111111111111111111111111111111111111111111111111111111111111111111111111");
-        assertEq(issuer.getAddress(_list(pq), 0), 0xB070aF17B5102d142748D7ABbea190B557e7C33f);
+        assertEq(issuer.getAddress(_list(pq), 0), 0xC77C53B830FB45Da1ef029d7B3d9872a42D3537C);
         Signer[] memory hybrid = new Signer[](2);
         hybrid[0] = _ecdsa(owner);
         hybrid[1] = pq;
-        assertEq(issuer.getAddress(hybrid, 0), 0x681C7fEe3dd36692D3ed888963cd635F0C488cf2);
+        assertEq(issuer.getAddress(hybrid, 0), 0x828cF3021C4309FB510Ab3C539aCb23415126D6a);
         (hybrid[0], hybrid[1]) = (hybrid[1], hybrid[0]);
-        assertEq(issuer.getAddress(hybrid, 0), 0x892D5014F78e4f750d8cBF0542005481f5a7Be20);
+        assertEq(issuer.getAddress(hybrid, 0), 0xC1288A14f0Ad94676dB96e5eC6714ce07abd797f);
     }
 
     function testSaltNonceDeploysDistinctAccountsAtUpdateNonceZero() public {
         Signer[] memory initial = _list(_ecdsa(owner));
-        bytes memory init = bytes.concat(
-            vm.getCode("ERC1967Proxy.sol:ERC1967Proxy"),
-            abi.encode(address(core), abi.encodeCall(Bootloader.initializeBootloader, initial))
-        );
-        address otherNonce = vm.computeCreate2Address(bytes32(uint256(7)), keccak256(init), address(issuer));
+        bytes32 salt = keccak256(abi.encode(initial, uint256(7)));
+        address otherNonce = vm.computeCreate2Address(salt, _proxyHash(), address(issuer));
+        assertEq(otherNonce, 0x90153a85343b3cA3d948BaFC6Bd5c645A2a0F4dd); // ethers nonce 7
         assertEq(issuer.getAddress(initial, 7), otherNonce);
         assertNotEq(otherNonce, proxy);
         assertEq(issuer.create(initial, 7), otherNonce);
@@ -61,6 +59,10 @@ contract DeploymentTest is AccountSetup {
         Bootloader deployed = Bootloader(otherNonce);
         assertEq(abi.encode(deployed.signers()), abi.encode(initial));
         assertEq(deployed.updateNonce(), 0);
+        vm.prank(address(issuer));
+        vm.expectRevert(Bootloader.Unauthorized.selector);
+        deployed.initializeBootloader(_list(_ecdsa(other)));
+        assertEq(abi.encode(deployed.signers()), abi.encode(initial));
     }
 
     function testSaltNonceWorksForSignedFirstUse() public {
@@ -69,18 +71,20 @@ contract DeploymentTest is AccountSetup {
         bytes memory setup = _setup(_one(_aa()));
         bytes[] memory calls = _migration(implementation, setup);
         bytes memory approval = _sig(OWNER_KEY, _bootHash(predicted, address(this), initial, 0, calls));
-        assertEq(issuer.createAccount(initial, 5, calls, approval), predicted);
+        assertEq(issuer.createAndMigrateWithSig(initial, 5, calls, approval), predicted);
         assertEq(AccountModular(payable(predicted)).implementation(), implementation);
         assertEq(AccountModular(payable(predicted)).updateNonce(), 1);
     }
 
-    function testCreate2InputsAreExactlyProxyCoreAndInitialList() public {
+    function _proxyHash() private view returns (bytes32) {
+        return
+            keccak256(bytes.concat(vm.getCode("ERC1967Proxy.sol:ERC1967Proxy"), abi.encode(address(core), bytes(""))));
+    }
+
+    function testCreate2CommitsSignersAndNonceWithFixedProxyCode() public {
         Signer memory initial = _ecdsa(owner);
-        bytes memory init = bytes.concat(
-            vm.getCode("ERC1967Proxy.sol:ERC1967Proxy"),
-            abi.encode(address(core), abi.encodeCall(Bootloader.initializeBootloader, _list(initial)))
-        );
-        assertEq(proxy, vm.computeCreate2Address(0, keccak256(init), address(issuer)));
+        bytes32 salt = keccak256(abi.encode(_list(initial), uint256(0)));
+        assertEq(proxy, vm.computeCreate2Address(salt, _proxyHash(), address(issuer)));
         assertNotEq(proxy, issuer.getAddress(_list(_ecdsa(other)), 0));
         assertNotEq(proxy, issuer.getAddress(_list(Signer(sphincsVerifier, abi.encodePacked(owner))), 0));
         vm.etch(address(ecdsaVerifier), "");
@@ -107,7 +111,7 @@ contract DeploymentTest is AccountSetup {
         ];
         vm.startStateDiffRecording();
         vm.prank(caller);
-        address deployed = adapter.createAccount(_list(initial), 0, calls, signature);
+        address deployed = adapter.createAndMigrateWithSig(_list(initial), 0, calls, signature);
         VmSafe.AccountAccess[] memory trace = vm.stopAndReturnStateDiff();
         assertEq(deployed, proxy);
         uint256 creations;
@@ -138,18 +142,21 @@ contract DeploymentTest is AccountSetup {
         bytes memory signature = _approval(address(adapter4337), target, setup);
         address creator = address(ep.senderCreator());
         vm.expectRevert(FactoryAdapter.Unauthorized.selector);
-        adapter4337.createAccount(_list(initial), 0, _migration(target, setup), signature);
+        adapter4337.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), signature);
         vm.prank(FRAME_CALLER);
         vm.expectRevert(FactoryAdapter.Unauthorized.selector);
-        adapter4337.createAccount(_list(initial), 0, _migration(target, setup), signature);
+        adapter4337.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), signature);
+        vm.prank(FRAME_CALLER);
+        vm.expectRevert(FactoryAdapter.Unauthorized.selector);
+        adapter4337.createAndMigrateWithClaim(_list(initial), 0, _migration(target, setup));
         vm.prank(creator);
         vm.expectRevert(FactoryAdapter.Unauthorized.selector);
-        adapterFrames.createAccount(_list(initial), 0, _migration(target, setup), signature);
+        adapterFrames.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), signature);
         vm.prank(FRAME_CALLER);
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        adapterFrames.createAccount(_list(initial), 0, _migration(target, setup), signature);
+        adapterFrames.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), signature);
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, _migration(target, setup), signature);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), signature);
         _empty();
     }
 
@@ -161,19 +168,19 @@ contract DeploymentTest is AccountSetup {
         bytes memory wrongKey = _sig(OTHER_KEY, _installationHash(address(this), initial, target, setup));
         bytes memory changedInit = bytes.concat(setup, hex"00");
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, _migration(target, setup), "");
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), "");
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, _migration(target, setup), wrongKey);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), wrongKey);
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, _migration(nextImplementation, setup), approval);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(nextImplementation, setup), approval);
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, _migration(target, changedInit), approval);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(target, changedInit), approval);
         vm.prank(other);
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, _migration(target, setup), approval);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), approval);
         vm.chainId(block.chainid + 1);
         vm.expectRevert(Bootloader.InvalidSignature.selector);
-        issuer.createAccount(_list(initial), 0, _migration(target, setup), approval);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), approval);
         _empty();
     }
 
@@ -181,7 +188,7 @@ contract DeploymentTest is AccountSetup {
         Signer memory initial = _ecdsa(owner);
         bytes memory approval = _approval(address(this), target, initData);
         vm.expectRevert(reason);
-        issuer.createAccount(_list(initial), 0, _migration(target, initData), approval);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(target, initData), approval);
         _empty();
     }
 
@@ -224,19 +231,19 @@ contract DeploymentTest is AccountSetup {
         address target = implementation;
         bytes memory setup = _activate(initial);
         bytes memory approval = _approval(address(this), target, setup);
-        assertEq(issuer.createAccount(_list(initial), 0, _migration(target, setup), approval), proxy);
+        assertEq(issuer.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), approval), proxy);
         bytes32 original = account.initialAuthority();
         _signed(_updates(_code(nextImplementation, "")), OWNER_KEY);
         vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
-        issuer.createAccount(_list(initial), 0, _migration(target, setup), approval);
+        issuer.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), approval);
         bytes memory aa = _approval(address(adapter4337), target, setup);
         vm.prank(address(ep.senderCreator()));
         vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
-        adapter4337.createAccount(_list(initial), 0, _migration(target, setup), aa);
+        adapter4337.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), aa);
         bytes memory frames = _approval(address(adapterFrames), target, setup);
         vm.prank(FRAME_CALLER);
         vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
-        adapterFrames.createAccount(_list(initial), 0, _migration(target, setup), frames);
+        adapterFrames.createAndMigrateWithSig(_list(initial), 0, _migration(target, setup), frames);
         vm.prank(proxy);
         vm.expectRevert(AccountAuth.AlreadyInitialized.selector);
         account.activate(keccak256(abi.encode(_list(initial))), _one(_aa()));
@@ -252,7 +259,8 @@ contract DeploymentTest is AccountSetup {
         bytes memory initCode = abi.encodePacked(
             address(adapter4337),
             abi.encodeCall(
-                FactoryAdapter.createAccount, (_list(initial), 0, _migration(implementation, invalid), signature)
+                FactoryAdapter.createAndMigrateWithSig,
+                (_list(initial), 0, _migration(implementation, invalid), signature)
             )
         );
         PackedUserOperation memory bad = _op(proxy, initCode, _mark());

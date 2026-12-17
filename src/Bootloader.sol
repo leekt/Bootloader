@@ -9,9 +9,18 @@ import {Call, UpdateExecution} from "./IPortableAccount.sol";
 import {AccountAuth} from "./auth/AccountAuth.sol";
 import {Signer, SignerLib} from "./auth/Signer.sol";
 
+/// @dev Reverts unless every current signer has a distinct claim for the supplied digest.
+interface IUpdateClaims {
+    function checkClaims(Signer[] calldata current, bytes32 digest) external view;
+}
+
 /// @notice A proxy can rotate its signer list here until it installs a destination account.
 contract Bootloader is AccountAuth, IERC7821 {
     address private immutable FACTORY = msg.sender;
+    // Pin the optional checker and its immutable verifier mappings. A relay cannot choose either.
+    IUpdateClaims private constant CLAIMS = IUpdateClaims(0x2Ba43bB562105958f395690F3E592ceeeBeC8a6D);
+    bytes32 private constant CLAIMS_HASH = 0xd124dc76e9deccd7af000f68c25f6f46fa863e1f8045456dd76d7de2ee444ed2;
+
     error Unauthorized();
     error InvalidSignature();
     error InvalidCalls();
@@ -22,10 +31,13 @@ contract Bootloader is AccountAuth, IERC7821 {
         _;
     }
 
-    /// @dev Only this call and the ordered signer list are part of the proxy constructor's setup.
+    /// @dev The factory validates the list committed in the salt and initializes the proxy immediately after CREATE2.
     function initializeBootloader(Signer[] calldata initial) external {
-        require(msg.sender == FACTORY && address(this).code.length == 0, Unauthorized());
-        // The factory has validated this exact list before constructing the proxy.
+        require(
+            msg.sender == FACTORY && ERC1967Utils.getImplementation() == SELF && _layout().signers.length == 0
+                && updateNonce() == 0,
+            Unauthorized()
+        );
         _setSigners(initial);
     }
 
@@ -51,7 +63,13 @@ contract Bootloader is AccountAuth, IERC7821 {
         bytes32 digest = _typed(
             keccak256(abi.encode(EXECUTE_TYPEHASH, _authorityHash(current), op.route, _hashUpdates(op.updates)))
         );
-        require(SignerLib.validate(current, digest, op.authorization), InvalidSignature());
+        // A single byte cannot be a length-prefixed ERC-7913 signature bundle.
+        if (op.authorization.length == 1 && op.authorization[0] == 0x01) {
+            require(address(CLAIMS).codehash == CLAIMS_HASH, InvalidSignature());
+            CLAIMS.checkClaims(current, digest);
+        } else {
+            require(SignerLib.validate(current, digest, op.authorization), InvalidSignature());
+        }
 
         // The last call may switch the proxy. Never dispatch another call under the new code.
         for (uint256 i; i < op.updates.length; ++i) {
@@ -80,7 +98,6 @@ contract Bootloader is AccountAuth, IERC7821 {
 
     function migrate(address implementation, bytes calldata initData) external onlySelf {
         require(initData.length >= 4, InvalidSetup());
-        ++_layout().updateNonce;
         _installImplementation(implementation, initData);
     }
 }

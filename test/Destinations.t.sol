@@ -3,9 +3,6 @@ pragma solidity ^0.8.28;
 
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
-import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
-import {Execution} from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
-import {BaseAccount} from "account-abstraction/core/BaseAccount.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {SimpleBunkerModeAccount} from "bunker/SimpleBunkerModeAccount.sol";
@@ -18,9 +15,18 @@ import {IAccountSigner} from "../src/examples/IAccountSigner.sol";
 import {AccountSetup} from "./helpers/AccountSetup.sol";
 
 /// @dev An initializer with the signer-list selector must see the live list, including any rotation.
-contract ListDestination {
-    address private immutable SELF = address(this);
+contract ListDestination is AccountAuth {
+    bytes32 private immutable expectedHash;
     error InvalidList();
+
+    constructor(Signer[] memory accepted) {
+        expectedHash = keccak256(abi.encode(accepted));
+    }
+
+    function checkSigners(Signer[] calldata proposed) external view override returns (bytes32) {
+        require(address(this) == SELF && keccak256(abi.encode(proposed)) == expectedHash, InvalidList());
+        return SIGNER_STORAGE;
+    }
 
     function initialize(Signer[] calldata expected) external {
         require(msg.sender == address(this) && ERC1967Utils.getImplementation() == SELF);
@@ -30,9 +36,19 @@ contract ListDestination {
     }
 }
 
-/// @dev No ERC-165, ERC-1822, shared storage or account-specific postcondition.
-contract IndependentDestination {
-    address immutable SELF = address(this);
+contract WritingDestination {
+    bool public written;
+
+    function checkSigners(Signer[] calldata) external returns (bytes32) {
+        written = true;
+        return SIGNER_STORAGE;
+    }
+
+    function initialize() external {}
+}
+
+/// @dev Accepts the shared layout directly without ERC-165, ERC-1822 or wallet-specific getters.
+contract IndependentDestination is AccountAuth {
     address public owner;
     error InvalidSetup();
 
@@ -42,13 +58,18 @@ contract IndependentDestination {
         require(key != address(0), InvalidSetup());
     }
 
+    function alterState(bool nonce) external {
+        if (nonce) ++_layout().updateNonce;
+        else _layout().signers[0].key = hex"01";
+    }
+
     function redirect(address other) external {
         ERC1967Utils.upgradeToAndCall(other, "");
     }
 }
 
-/// @dev Shares only the two credential getters. The destination stores the list in its own bytes slot.
-contract ReadableDestination is IAccountSigner, IERC165 {
+/// @dev A compatible namespace alone cannot guarantee that a wallet reports its inherited policy.
+contract ReadableDestination is AccountAuth, IAccountSigner, IERC165 {
     bytes private encoded;
     bytes32 public signerHash;
 
@@ -68,12 +89,11 @@ contract ReadableDestination is IAccountSigner, IERC165 {
 }
 
 contract DestinationsTest is AccountSetup {
-    uint256 constant NEXT_KEY = 0xD00D;
     uint256 constant BACKUP_KEY = 0xCAFE;
 
     function _first(address target, bytes memory setup) private {
         bytes memory approval = _approval(address(this), target, setup);
-        assertEq(issuer.createAccount(_list(_ecdsa(owner)), 0, _migration(target, setup), approval), proxy);
+        assertEq(issuer.createAndMigrateWithSig(_list(_ecdsa(owner)), 0, _migration(target, setup), approval), proxy);
         assertEq(_target(), target);
     }
 
@@ -83,7 +103,7 @@ contract DestinationsTest is AccountSetup {
         assertEq(_target(), target);
     }
 
-    function testNoDestinationInterfaceRequiredOnEitherPath() public {
+    function testCompatibleDestinationNeedsNoOtherInterfaces() public {
         address target = address(new IndependentDestination());
         bytes memory setup = abi.encodeCall(IndependentDestination.initialize, other);
         uint256 snapshot = vm.snapshotState();
@@ -97,7 +117,7 @@ contract DestinationsTest is AccountSetup {
         assertEq(IndependentDestination(proxy).owner(), other);
     }
 
-    function testSignedUpgradeChecksBothGettersWithoutAnAuthorityHashOrSharedKeyStore() public {
+    function testSignedUpgradeStillChecksAdvertisedGetters() public {
         _direct(_aa());
         bytes32 expected = account.signerHash();
         address target = address(new ReadableDestination());
@@ -125,7 +145,7 @@ contract DestinationsTest is AccountSetup {
         bytes memory init = abi.encodeCall(IndependentDestination.redirect, nextImplementation);
         bytes memory approval = _approval(address(this), target, init);
         vm.expectRevert(AccountAuth.InvalidImplementation.selector);
-        issuer.createAccount(_list(_ecdsa(owner)), 0, _migration(target, init), approval);
+        issuer.createAndMigrateWithSig(_list(_ecdsa(owner)), 0, _migration(target, init), approval);
         assertEq(proxy.code.length, 0);
         _direct(_aa());
         for (uint256 i; i < 2; ++i) {
@@ -143,7 +163,7 @@ contract DestinationsTest is AccountSetup {
         bytes memory init = abi.encodeCall(IndependentDestination.initialize, address(0));
         bytes memory approval = _approval(address(this), target, init);
         vm.expectRevert(IndependentDestination.InvalidSetup.selector);
-        issuer.createAccount(_list(_ecdsa(owner)), 0, _migration(target, init), approval);
+        issuer.createAndMigrateWithSig(_list(_ecdsa(owner)), 0, _migration(target, init), approval);
         assertEq(proxy.code.length, 0);
         _direct(_aa());
         assertTrue(account.supportsInterface(type(IAccountSigner).interfaceId));
@@ -167,7 +187,7 @@ contract DestinationsTest is AccountSetup {
     }
 
     function testListInitializerCannotImplicitlyClearSigners() public {
-        address target = address(new ListDestination());
+        address target = address(new ListDestination(_list(_ecdsa(owner))));
         bytes memory init = abi.encodeCall(ListDestination.initialize, _list(_ecdsa(owner)));
         uint256 snapshot = vm.snapshotState();
         _first(target, init);
@@ -179,6 +199,13 @@ contract DestinationsTest is AccountSetup {
         bytes memory rotation = _proven(other, OTHER_KEY);
         bytes[] memory change = _updates(rotation, _code(target, init));
         bytes memory signature = _sig(OWNER_KEY, _updateHash(account, change, DEADLINE));
+        // The old policy is acceptable to this destination, the proposed policy is not.
+        vm.expectRevert(AccountAuth.InvalidImplementation.selector);
+        account.execute(OPDATA, _signedData(change, DEADLINE, signature));
+        assertEq(account.authorityHash(), account.initialAuthority());
+        target = address(new ListDestination(_list(_ecdsa(other))));
+        change = _updates(rotation, _code(target, init));
+        signature = _sig(OWNER_KEY, _updateHash(account, change, DEADLINE));
         vm.expectRevert(ListDestination.InvalidList.selector);
         account.execute(OPDATA, _signedData(change, DEADLINE, signature));
         assertEq(_target(), implementation);
@@ -192,77 +219,79 @@ contract DestinationsTest is AccountSetup {
         assertEq(uint256(vm.load(proxy, bytes32(uint256(SIGNER_STORAGE) + 1))), 3);
     }
 
-    function _yoav(bool first) private {
+    function _rejectFresh(address target, bytes memory setup) private {
+        bytes memory approval = _approval(address(this), target, setup);
+        vm.expectRevert(AccountAuth.InvalidImplementation.selector);
+        issuer.createAndMigrateWithSig{gas: 1_500_000}(_list(_ecdsa(owner)), 0, _migration(target, setup), approval);
+        assertEq(proxy.code.length, 0);
+        assertEq(vm.getNonce(proxy), 0);
+    }
+
+    function _rejectBoth(address target, bytes memory setup) private {
+        _rejectFresh(target, setup);
+        _direct(_aa());
+        PackedUserOperation memory op = _update(_single(1, _code(target, setup)), "", OWNER_KEY);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                IEntryPoint.FailedOpWithRevert.selector,
+                0,
+                "AA23 reverted",
+                abi.encodeWithSelector(AccountAuth.InvalidImplementation.selector)
+            )
+        );
+        _handle(op);
+        assertEq(account.authorityHash(), account.initialAuthority());
+        assertEq(_target(), implementation);
+        assertEq(ep.getNonce(proxy, 0), 0);
+    }
+
+    function testYoavBunkerLacksPortableSignerCheck() public {
         address target = _deploy("SimpleBunkerModeAccount.sol:SimpleBunkerModeAccount", abi.encode(EP));
         address[] memory keys = new address[](2);
         keys[0] = other;
         keys[1] = vm.addr(BACKUP_KEY);
-        bytes memory setup = abi.encodeCall(SimpleBunkerModeAccount.initialize, keys);
-        if (first) _first(target, setup);
-        else _switch(target, setup);
-        SimpleBunkerModeAccount bunker = SimpleBunkerModeAccount(payable(proxy));
-        assertEq(bunker.keys(owner), 0);
-        assertEq(bunker.keys(other), 1);
-        assertEq(bunker.keys(keys[1]), 1);
-        BaseAccount.Call[] memory calls = new BaseAccount.Call[](1);
-        calls[0] = BaseAccount.Call(address(marker), 0, abi.encodeCall(marker.mark, ()));
-        address next = vm.addr(NEXT_KEY);
-        PackedUserOperation memory op = _op(proxy, "", abi.encodeCall(bunker.rotateAndExecute, (next, calls)));
-        op.signature = _raw(OTHER_KEY, ep.getUserOpHash(op));
-        _receipt(op, true);
-        assertEq(bunker.keys(other), 2);
-        assertEq(bunker.keys(next), 1);
-        assertEq(bunker.keys(keys[1]), 1);
-        assertEq(marker.lastCaller(), proxy);
-        // Even an independently authorized second key cannot reinstall the retired one.
-        op = _op(proxy, "", abi.encodeCall(bunker.rotateAndExecute, (other, calls)));
-        op.signature = _raw(BACKUP_KEY, ep.getUserOpHash(op));
-        vm.expectRevert(abi.encodeWithSelector(IEntryPoint.FailedOp.selector, 0, "AA24 signature error"));
-        _handle(op);
-        assertEq(marker.hits(), 1);
-        assertEq(bunker.keys(keys[1]), 1);
+        _rejectBoth(target, abi.encodeCall(SimpleBunkerModeAccount.initialize, keys));
     }
 
-    function testDirectYoavBunkerFirstUseAndRotation() public {
-        _yoav(true);
-    }
-
-    function testRuntimeToYoavBunkerAndRotation() public {
-        _yoav(false);
-    }
-
-    function _leekt(bool first) private {
+    function testLeektBunkerLacksPortableSignerCheck() public {
         address target = _deploy("BunkerAccount.sol:BunkerAccount", "");
-        address backup = vm.addr(BACKUP_KEY);
-        bytes memory setup = abi.encodeCall(BunkerAccount.initialize, (other, backup));
-        if (first) _first(target, setup);
-        else _switch(target, setup);
-        BunkerAccount bunker = BunkerAccount(payable(proxy));
-        assertEq(bunker.signer0(), other);
-        assertEq(bunker.signer1(), backup);
-        address next = vm.addr(NEXT_KEY);
-        Execution[] memory calls = new Execution[](1);
-        calls[0] = Execution(address(marker), 0, abi.encodeCall(marker.mark, ()));
-        bytes memory data = abi.encode(calls, abi.encodePacked(next));
-        PackedUserOperation memory op =
-            _op(proxy, "", abi.encodeCall(bunker.execute, (bunker.BATCH_OPDATA_MODE(), data)));
-        op.nonce = bunker.encodeSignerNonce(other);
-        op.signature = _raw(OTHER_KEY, ep.getUserOpHash(op));
-        _handle(op);
-        assertEq(marker.lastCaller(), proxy);
-        assertEq(marker.hits(), 1);
-        assertEq(bunker.signer0(), next);
-        assertEq(bunker.signer1(), backup);
-        assertEq(ep.getNonce(proxy, uint192(uint160(other))), op.nonce + 1);
-        bytes32 hash = keccak256("offchain");
-        assertNotEq(IERC1271(proxy).isValidSignature(hash, _raw(NEXT_KEY, hash)), IERC1271.isValidSignature.selector);
+        _rejectBoth(target, abi.encodeCall(BunkerAccount.initialize, (other, vm.addr(BACKUP_KEY))));
     }
 
-    function testDirectLeektBunkerFirstUseAndRotation() public {
-        _leekt(true);
+    function testCompatibilityRequiresExactlyOneNamespaceWordBeforeSetup() public {
+        address target = address(new IndependentDestination());
+        bytes memory setup = abi.encodeCall(IndependentDestination.initialize, other);
+        bytes memory check = abi.encodeCall(AccountAuth.checkSigners, _list(_ecdsa(owner)));
+        vm.mockCallRevert(target, check, hex"deadbeef");
+        _rejectFresh(target, setup);
+        vm.mockCall(target, check, "");
+        _rejectFresh(target, setup);
+        vm.mockCall(target, check, abi.encodePacked(bytes31(SIGNER_STORAGE)));
+        _rejectFresh(target, setup);
+        vm.mockCall(target, check, abi.encode(bytes32(0)));
+        _rejectFresh(target, setup);
+        vm.mockCall(target, check, abi.encode(SIGNER_STORAGE, uint256(0)));
+        _rejectFresh(target, setup);
+        vm.clearMockedCalls();
+        _first(target, setup);
     }
 
-    function testRuntimeToLeektBunkerAndRotation() public {
-        _leekt(false);
+    function testCompatibilityCheckIsStaticForBothPaths() public {
+        WritingDestination target = new WritingDestination();
+        _rejectBoth(address(target), abi.encodeCall(target.initialize, ()));
+        assertFalse(target.written());
+    }
+
+    function testDelegatedAddressIsNotAnImplementation() public {
+        vm.setEvmVersion("prague");
+        vm.signAndAttachDelegation(implementation, OTHER_KEY);
+        vm.expectCall(other, abi.encodeWithSelector(AccountAuth.checkSigners.selector), 0);
+        _rejectBoth(other, _activate(_ecdsa(owner)));
+    }
+
+    function testSetupCannotChangeInheritedKeysOrNonce() public {
+        address target = address(new IndependentDestination());
+        _rejectFresh(target, abi.encodeCall(IndependentDestination.alterState, false));
+        _rejectBoth(target, abi.encodeCall(IndependentDestination.alterState, true));
     }
 }

@@ -152,7 +152,7 @@ abstract contract FrameSetup is AccountSetup {
     function _deployment() internal view returns (bytes memory) {
         bytes memory setup = _setup(_one(_frames()));
         return abi.encodeCall(
-            FactoryAdapter.createAccount,
+            FactoryAdapter.createAndMigrateWithSig,
             (
                 _list(_ecdsa(owner)),
                 0,

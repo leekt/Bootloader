@@ -22,6 +22,8 @@ const ecdsa = contract("Secp256k1Verifier", [], "Verifiers");
 const sphincs = contract("SphincsVerifier", [], "Verifiers");
 const primitive = child(sphincs);
 const modular = contract("AccountModular");
+const transport4337 = contract("Transport4337");
+const account7702 = contract("Account7702", [transport4337]);
 // The external singleton uses MetaMask's published salt and initcode, not the local zero salt.
 const { transactions } = require("../lib/delegation-framework/broadcast/DeployDelegationFramework.s.sol/1/run-latest.json");
 const { transaction: { to, input } } = transactions.find(t => t.contractName === "DelegationManager");
@@ -34,14 +36,22 @@ const frameClaims = contract("FrameClaims", [frameHelper, sphincsProof, ecdsa, s
 const signers = "tuple(address verifier,bytes key)[]";
 const owner = new Wallet(toBeHex(0xa11ce, 32)).address;
 const initial = [[ecdsa, owner]];
+const eoa = new Wallet(toBeHex(0xe0a, 32)).address;
+const sponsoredSetupHash = TypedDataEncoder.hash(
+  { name: "LeanAccount", version: "1", chainId: 31337, verifyingContract: eoa },
+  {
+    Initialize4337: [{ name: "implementation", type: "address" }, { name: "signers", type: "Signer[]" }],
+    Signer: [{ name: "verifier", type: "address" }, { name: "key", type: "bytes" }]
+  },
+  { implementation: account7702, signers: initial.map(([verifier, key]) => ({ verifier, key })) }
+);
 // Public encoding fixture. No signature is implied by the 36 example bytes.
 const pq = [[sphincs, "0x" + "11".repeat(36)]];
 const hybrid = [...initial, ...pq];
-// The factory's CREATE2 salt is the caller's uint256 account nonce. These vectors use nonce 0.
+const proxyInit = concat([artifact("ERC1967Proxy").bytecode.object, abi.encode(["address", "bytes"], [bootloader, "0x"])]);
 function predict(list, nonce = 0) {
-  const data = boot.encodeFunctionData("initializeBootloader", [list]);
-  const init = concat([artifact("ERC1967Proxy").bytecode.object, abi.encode(["address", "bytes"], [bootloader, data])]);
-  return deploy(init, factory, zeroPadValue(toBeHex(nonce), 32));
+  const accountSalt = keccak256(abi.encode([signers, "uint256"], [list, nonce]));
+  return deploy(proxyInit, factory, accountSalt);
 }
 const proxy = predict(initial);
 const signerHash = keccak256(abi.encode([signers], [initial]));
@@ -76,9 +86,9 @@ const frames = [
 ];
 const tx = encodeRlp([n(31337), [], n(1), proxy, frames, [n(2n * 10n ** 18n), n(10n ** 9n)], []]);
 console.log(JSON.stringify({
-  deployer, salt, factory, bootloader, ecdsa, sphincs, primitive, initial, signerHash, proxy,
+  deployer, salt, factory, bootloader, ecdsa, sphincs, primitive, initial, signerHash, proxy, proxyNonce7: predict(initial, 7),
   entryPoint, senderCreator, modular, updateDigest,
-  transport4337: contract("Transport4337"), transport7710: contract("Transport7710"),
+  transport4337, account7702, eoa, sponsoredSetupHash, transport7710: contract("Transport7710"),
   transport1271: contract("Transport1271"), delegationManager,
   transportFrames: contract("TransportFrames", [frameClaims]), frameHelper, sphincsProof, frameClaims,
   adapter4337: contract("Factory4337", [factory, senderCreator], "FactoryAdapters"),
