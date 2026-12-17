@@ -21,6 +21,7 @@ remappings = [
   "lib/bunker/contracts/src/:@openzeppelin/contracts/=lib/bunker/contracts/lib/openzeppelin-contracts/contracts/",
   "bunker/=lib/bunker/contracts/src/",
   "lean/=lib/lean-account/",
+  "portable-lean/=lib/portable-lean-account/src/",
   "forge-std/=lib/lean-account/lib/forge-std/src/",
   "account-abstraction/=lib/lean-account/lib/account-abstraction/contracts/",
   "@openzeppelin/contracts/=lib/lean-account/lib/openzeppelin-contracts/contracts/",

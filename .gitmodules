@@ -13,3 +13,6 @@
 [submodule "lib/delegation-framework"]
 	path = lib/delegation-framework
 	url = https://github.com/MetaMask/delegation-framework.git
+[submodule "lib/portable-lean-account"]
+	path = lib/portable-lean-account
+	url = https://github.com/kassandraoftroy/lean-account
